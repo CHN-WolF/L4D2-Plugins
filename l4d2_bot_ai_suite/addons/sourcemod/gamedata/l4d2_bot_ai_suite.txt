@@ -1,0 +1,33 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"Offsets"
+		{
+			"CNavArea::m_damagingTickCount"
+			{
+				"windows"	"112"
+				"linux"		"112"
+			}
+		}
+
+		"Signatures"
+		{
+			"CInferno::IsTouching<CNavArea>"
+			{
+				"library"	"server"
+				"linux"		"@_ZNK8CInferno10IsTouchingEPK8CNavArea"
+				"mac"		"@_ZNK8CInferno10IsTouchingEPK8CNavArea"
+				"windows"	"\x55\x8B\xEC\x83\xEC\x10\x83\x7D\x08\x00"
+			}
+
+			"CNavArea::MarkAsBlocked"
+			{
+				"library"	"server"
+				"linux"		"@_ZN8CNavArea13MarkAsBlockedEiP11CBaseEntityb"
+				"mac"		"@_ZN8CNavArea13MarkAsBlockedEiP11CBaseEntityb"
+				"windows"	"\x55\x8B\xEC\x51\xF6\x05\x2A\x2A\x2A\x2A\x01"
+			}
+		}
+	}
+}

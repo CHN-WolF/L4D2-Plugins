@@ -1,0 +1,826 @@
+// ====================================================================================================
+// L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
+// ====================================================================================================
+
+#define SUITE_VERSION  "1.7.2"
+#define SUITE_CFG_NAME "l4d2_bot_ai_suite"
+#define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
+#define SUITE_GAMEDATA "l4d2_bot_ai_suite"
+
+// Optional natives exposed by server's l4d2_item_hint.smx (marked optional in AskPluginLoad2)
+native bool L4D2_ItemHint_MarkInfected(int client, int infected, bool bIsWitch = false);
+native bool L4D2_ItemHint_IsInfectedMarked(int infected);
+native bool L4D2_ItemHint_MarkSpot(int client, const float pos[3]);
+
+#define TEAM_SURVIVOR  2
+#define TEAM_INFECTED  3
+
+#define ZOMBIE_SMOKER  1
+#define ZOMBIE_BOOMER  2
+#define ZOMBIE_HUNTER  3
+#define ZOMBIE_SPITTER 4
+#define ZOMBIE_JOCKEY  5
+#define ZOMBIE_CHARGER 6
+#define ZOMBIE_TANK    8
+
+#define TGT_NONE       0
+#define TGT_PIN_SI     1
+#define TGT_BOOMER_SHV 2
+#define TGT_LEAP_SI    3
+#define TGT_ROCK       4
+#define TGT_CLOSE_CI   5
+#define TGT_COVER_CI   6
+#define TGT_SI         7
+#define TGT_COMMON     8
+#define TGT_TANK       9
+#define TGT_WITCH      10
+#define TGT_RIOT_FLANK 11
+
+// Shared cross-module runtime states (zero native overhead!)
+bool g_bHazardEscaping[MAXPLAYERS + 1];
+bool g_bTriggerActive[MAXPLAYERS + 1];
+bool g_bTriggerPressingUse[MAXPLAYERS + 1];
+bool g_bScavengeActive[MAXPLAYERS + 1];
+bool g_bFormationRescuing[MAXPLAYERS + 1];
+int  g_iFormationLeader[MAXPLAYERS + 1];
+int  g_iSpottedSIList[8];
+int  g_iSpottedSICount = 0;
+int  g_iCombatTargetKind[MAXPLAYERS + 1];
+bool g_bCombatFlankingRiot[MAXPLAYERS + 1];
+bool g_bCombatKitingTank[MAXPLAYERS + 1];
+bool g_bPlayerBiled[MAXPLAYERS + 1];
+float g_fBotReloadClaimUntil[MAXPLAYERS + 1];
+bool g_bHordeActive = false;
+bool g_bHordeThrowing[MAXPLAYERS + 1];
+bool g_bHordeHoldBot[MAXPLAYERS + 1];
+bool g_bAvoidFireline = true;
+float g_fHumanLastFire[MAXPLAYERS + 1];
+bool g_bLadderWaiting[MAXPLAYERS + 1];
+bool g_bLadderClearing[MAXPLAYERS + 1];
+bool g_bEndZoneEntering[MAXPLAYERS + 1];
+bool g_bDoorClosingBot[MAXPLAYERS + 1];
+bool g_bItemHintAvailable = false;
+int  g_iRoundTankSpawnedCount = 0;
+int  g_iRoundTankKilledCount  = 0;
+
+stock bool BotAI_IsAliveHuman(int client)
+{
+	return (client > 0 && client <= MaxClients
+		&& IsClientInGame(client)
+		&& !IsFakeClient(client)
+		&& GetClientTeam(client) == TEAM_SURVIVOR
+		&& IsPlayerAlive(client));
+}
+
+stock bool BotAI_IsAliveBot(int client)
+{
+	return (client > 0 && client <= MaxClients
+		&& IsClientInGame(client)
+		&& IsFakeClient(client)
+		&& GetClientTeam(client) == TEAM_SURVIVOR
+		&& IsPlayerAlive(client));
+}
+
+stock bool BotAI_HasAliveHuman()
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (BotAI_IsAliveHuman(i))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+stock float BotAI_NormalizeAngle(float ang)
+{
+	while (ang > 180.0) ang -= 360.0;
+	while (ang < -180.0) ang += 360.0;
+	return ang;
+}
+
+stock float BotAI_GetDistXY(const float a[3], const float b[3])
+{
+	float dx = a[0] - b[0];
+	float dy = a[1] - b[1];
+	return SquareRoot(dx * dx + dy * dy);
+}
+
+public bool BotAI_TraceFilter_WorldOnly(int entity, int contentsMask, any data)
+{
+	return (entity == 0);
+}
+
+stock bool BotAI_HasWorldLOS(int ignoreEnt, const float startPos[3], const float endPos[3])
+{
+	Handle tr = TR_TraceRayFilterEx(startPos, endPos, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, ignoreEnt);
+	bool clear = !TR_DidHit(tr);
+	delete tr;
+	return clear;
+}
+
+public bool BotAI_TraceFilter_WalkBlockers(int entity, int contentsMask, any data)
+{
+	if (entity == data) return false;
+	if (entity == 0) return true;
+	if (entity > 0 && entity <= MaxClients) return false;
+
+	char cls[32];
+	if (GetEntityClassname(entity, cls, sizeof(cls)))
+	{
+		if (strcmp(cls, "infected") == 0
+			|| strcmp(cls, "witch") == 0
+			|| strcmp(cls, "tank_rock") == 0
+			|| strncmp(cls, "weapon_", 7) == 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Player-hull trace that catches ALL solid obstacles (world, train cars/prop_static, prop_dynamic, func_brush, doors, railings, playerclip)
+stock bool BotAI_TraceWalkStep(int ignoreEnt, const float startPos[3], const float endPos[3], float &outFrac)
+{
+	static const float mins[3] = { -14.0, -14.0, 18.0 };
+	static const float maxs[3] = {  14.0,  14.0, 64.0 };
+	Handle tr = TR_TraceHullFilterEx(startPos, endPos, mins, maxs, MASK_PLAYERSOLID, BotAI_TraceFilter_WalkBlockers, ignoreEnt);
+	bool hit = TR_DidHit(tr);
+	outFrac = TR_GetFraction(tr);
+	delete tr;
+	return !hit;
+}
+
+// Verifies both horizontal player-hull clearance AND continuous solid ground (no train walls, fences, closed doors, or manhole/ledge dropoffs!)
+stock bool BotAI_HasWalkableDirectPath(int ignoreEnt, const float startPos[3], const float endPos[3])
+{
+	float frac;
+	if (!BotAI_TraceWalkStep(ignoreEnt, startPos, endPos, frac))
+	{
+		return false;
+	}
+
+	float distXY = BotAI_GetDistXY(startPos, endPos);
+	int samples = (distXY > 140.0) ? 2 : 1;
+	float probeStart[3], probeEnd[3];
+	for (int s = 1; s <= samples; s++)
+	{
+		float t = float(s) / float(samples + 1);
+		probeStart[0] = startPos[0] + (endPos[0] - startPos[0]) * t;
+		probeStart[1] = startPos[1] + (endPos[1] - startPos[1]) * t;
+		probeStart[2] = startPos[2] + (endPos[2] - startPos[2]) * t + 26.0;
+		probeEnd[0]   = probeStart[0];
+		probeEnd[1]   = probeStart[1];
+		probeEnd[2]   = probeStart[2] - 78.0; // Allow normal stairs/curbs, reject manholes/balcony drops
+
+		Handle trG = TR_TraceRayFilterEx(probeStart, probeEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_WalkBlockers, ignoreEnt);
+		bool hasGround = TR_DidHit(trG);
+		delete trG;
+		if (!hasGround)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+stock bool BotAI_IsPosInRescueVehicle(const float pos[3])
+{
+	if (!L4D_IsMissionFinalMap()) return false;
+	Address area = L4D_GetNearestNavArea(pos, 75.0, false, false, false, TEAM_SURVIVOR);
+	if (area == Address_Null) return false;
+	return ((L4D_GetNavArea_SpawnAttributes(area) & NAV_SPAWN_RESCUE_VEHICLE) != 0);
+}
+
+stock bool BotAI_IsInRescueVehicle(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || !IsPlayerAlive(client)) return false;
+	if (!L4D_IsMissionFinalMap()) return false;
+	float pos[3];
+	GetClientAbsOrigin(client, pos);
+	return BotAI_IsPosInRescueVehicle(pos);
+}
+
+stock bool BotAI_IsInEndSafeOrEscape(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || !IsPlayerAlive(client)) return false;
+	if (L4D_IsInLastCheckpoint(client)) return true;
+	if (L4D_IsMissionFinalMap() && (L4D_IsFinaleEscapeInProgress() || BotAI_IsInRescueVehicle(client)))
+	{
+		return BotAI_IsInRescueVehicle(client);
+	}
+	return false;
+}
+
+stock bool BotAI_IsPosInEndSafeOrEscape(const float pos[3])
+{
+	float p[3];
+	p = pos;
+	if (L4D_IsPositionInLastCheckpoint(p)) return true;
+	return BotAI_IsPosInRescueVehicle(p);
+}
+
+public bool BotAI_TraceFilter_SightBlockers(int entity, int contentsMask, any data)
+{
+	if (entity == data) return false;
+	if (entity == 0) return true;
+	if (entity > 0 && entity <= MaxClients) return false;
+
+	char cls[32];
+	if (GetEntityClassname(entity, cls, sizeof(cls)))
+	{
+		if (strcmp(cls, "infected") == 0
+			|| strcmp(cls, "witch") == 0
+			|| strcmp(cls, "tank_rock") == 0
+			|| strncmp(cls, "weapon_", 7) == 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Strict human line-of-sight check: blocks on world brushes, closed doors, vehicles, solid props, crates & obstacles (NO wallhack/pre-lock!)
+stock bool BotAI_HasSightLOS(int bot, const float startPos[3], const float endPos[3], int targetEnt)
+{
+	// Pass 1: Opaque visual blockers (world walls, opaque doors, solid brush walls, hills)
+	Handle tr = TR_TraceRayFilterEx(startPos, endPos, MASK_VISIBLE, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+	bool blocked = (TR_DidHit(tr) && TR_GetEntityIndex(tr) != targetEnt);
+	delete tr;
+	if (blocked)
+	{
+		return false;
+	}
+
+	// Pass 2: Solid props/vehicles/doors/barricades that block bullets & physical line of sight (grates pass through)
+	tr = TR_TraceRayFilterEx(startPos, endPos, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+	blocked = (TR_DidHit(tr) && TR_GetEntityIndex(tr) != targetEnt);
+	delete tr;
+	return !blocked;
+}
+
+// Checks chest first, then head (for enemies peeking over low cover), returning the exact visible aim point!
+stock bool BotAI_GetVisibleAimPoint(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3])
+{
+	float chestPos[3];
+	if (!BotAI_GetEntityAimPoint(targetEnt, kind, chestPos))
+	{
+		return false;
+	}
+
+	if (BotAI_HasSightLOS(bot, botEye, chestPos, targetEnt))
+	{
+		outAimPos = chestPos;
+		return true;
+	}
+
+	// Try head/eye point for targets peeking over low barricades/vehicles/windows
+	if (kind != TGT_ROCK)
+	{
+		float headPos[3];
+		if (targetEnt >= 1 && targetEnt <= MaxClients && IsClientInGame(targetEnt) && IsPlayerAlive(targetEnt))
+		{
+			GetClientEyePosition(targetEnt, headPos);
+			headPos[2] -= 3.0;
+		}
+		else
+		{
+			headPos = chestPos;
+			headPos[2] += 13.0;
+		}
+
+		if (BotAI_HasSightLOS(bot, botEye, headPos, targetEnt))
+		{
+			outAimPos = headPos;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+stock bool BotAI_IsTeammateChannelingVIP(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR || !IsPlayerAlive(client))
+	{
+		return false;
+	}
+
+	int act = GetEntProp(client, Prop_Send, "m_iCurrentUseAction");
+	if (act == view_as<int>(L4D2UseAction_Healing)
+		|| act == view_as<int>(L4D2UseAction_AmmoPack)
+		|| act == view_as<int>(L4D2UseAction_Defibing)
+		|| act == view_as<int>(L4D2UseAction_DeployIncendiary)
+		|| act == view_as<int>(L4D2UseAction_DeployExplosive)
+		|| act == view_as<int>(L4D2UseAction_PouringGas)
+		|| act == view_as<int>(L4D2UseAction_Cola)
+		|| act == view_as<int>(L4D2UseAction_Button))
+	{
+		return true;
+	}
+
+	if (GetEntPropEnt(client, Prop_Send, "m_reviveTarget") > 0)
+	{
+		return true;
+	}
+
+	return false;
+}
+
+stock bool BotAI_IsTeammateReloading(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR || !IsPlayerAlive(client))
+	{
+		return false;
+	}
+
+	if (GetGameTime() < g_fBotReloadClaimUntil[client])
+	{
+		return true;
+	}
+
+	int wpn = GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
+	if (wpn <= MaxClients || !IsValidEntity(wpn)) return false;
+
+	int slot0 = GetPlayerWeaponSlot(client, 0);
+	int slot1 = GetPlayerWeaponSlot(client, 1);
+	if (wpn != slot0 && wpn != slot1) return false;
+
+	char cls[40];
+	GetEntityClassname(wpn, cls, sizeof(cls));
+	if (strcmp(cls, "weapon_melee") == 0 || strcmp(cls, "weapon_chainsaw") == 0)
+	{
+		return false;
+	}
+
+	if (HasEntProp(wpn, Prop_Send, "m_bInReload") && GetEntProp(wpn, Prop_Send, "m_bInReload") != 0)
+	{
+		return true;
+	}
+	if (HasEntProp(wpn, Prop_Send, "m_iClip1") && GetEntProp(wpn, Prop_Send, "m_iClip1") == 0)
+	{
+		return true;
+	}
+	return false;
+}
+
+// True when teammate is carrying an objective item (gascan/cola/gnome/propane/oxygen) or holding medkit/pills/throwable (unarmed!)
+stock bool BotAI_IsTeammateUnarmedOrCarrying(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR || !IsPlayerAlive(client))
+	{
+		return false;
+	}
+	if (L4D_IsPlayerIncapacitated(client) || L4D_IsPlayerHangingFromLedge(client) || L4D_IsPlayerPinned(client))
+	{
+		return false;
+	}
+
+	int wpn = GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
+	if (wpn <= MaxClients || !IsValidEntity(wpn)) return true;
+
+	int slot0 = GetPlayerWeaponSlot(client, 0);
+	int slot1 = GetPlayerWeaponSlot(client, 1);
+	if (wpn != slot0 && wpn != slot1)
+	{
+		return true; // Holding throwable / medkit / defib / upgrade pack / pills / adrenaline / gascan / cola / gnome!
+	}
+	return false;
+}
+
+stock bool BotAI_IsTeammateLowHPOrBW(int client)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR || !IsPlayerAlive(client))
+	{
+		return false;
+	}
+	if (L4D_IsPlayerIncapacitated(client)) return false;
+	if (L4D_IsPlayerOnThirdStrike(client)) return true;
+
+	int effHp = GetClientHealth(client) + L4D_GetPlayerTempHealth(client);
+	return (effHp <= 28);
+}
+
+stock bool BotAI_IsInHumanFOV(const float eyePos[3], const float eyeAng[3], const float targetPos[3], float halfYawDeg, float halfPitchDeg = 68.0)
+{
+	float dir[3], toAng[3];
+	MakeVectorFromPoints(eyePos, targetPos, dir);
+	GetVectorAngles(dir, toAng);
+
+	float yawDiff   = FloatAbs(BotAI_NormalizeAngle(toAng[1] - eyeAng[1]));
+	float pitchDiff = FloatAbs(BotAI_NormalizeAngle(toAng[0] - eyeAng[0]));
+	return (yawDiff <= halfYawDeg && pitchDiff <= halfPitchDeg);
+}
+
+public bool BotAI_TraceFilter_NoSelf(int entity, int contentsMask, any data)
+{
+	return (entity != data);
+}
+
+stock bool BotAI_HasLivingCommonWithin(const float pos[3], float rangeSqr)
+{
+	int ci = -1;
+	float ciPos[3];
+	while ((ci = FindEntityByClassname(ci, "infected")) != -1)
+	{
+		if (!IsValidEntity(ci)) continue;
+		if (GetEntProp(ci, Prop_Data, "m_lifeState") != 0 || GetEntProp(ci, Prop_Data, "m_iHealth") <= 0) continue;
+
+		GetEntPropVector(ci, Prop_Send, "m_vecOrigin", ciPos);
+		if (GetVectorDistance(pos, ciPos, true) <= rangeSqr)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+stock bool BotAI_IsAnySurvivorCloseTo(const float pos[3], float distLimit)
+{
+	float sPos[3];
+	float limSqr = distLimit * distLimit;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsClientInGame(i) && GetClientTeam(i) == TEAM_SURVIVOR && IsPlayerAlive(i))
+		{
+			GetClientAbsOrigin(i, sPos);
+			if (GetVectorDistance(pos, sPos, true) <= limSqr)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+stock bool BotAI_IsPinnedAttacker(int si)
+{
+	for (int s = 1; s <= MaxClients; s++)
+	{
+		if (!IsClientInGame(s) || GetClientTeam(s) != TEAM_SURVIVOR || !IsPlayerAlive(s)) continue;
+		if (GetEntPropEnt(s, Prop_Send, "m_pounceAttacker") == si) return true;
+		if (GetEntPropEnt(s, Prop_Send, "m_tongueOwner") == si) return true;
+		if (GetEntPropEnt(s, Prop_Send, "m_jockeyAttacker") == si) return true;
+		if (GetEntPropEnt(s, Prop_Send, "m_carryAttacker") == si) return true;
+		if (GetEntPropEnt(s, Prop_Send, "m_pummelAttacker") == si) return true;
+	}
+	return false;
+}
+
+stock bool BotAI_GetEntityAimPoint(int ent, int kind, float outPos[3])
+{
+	if (!IsValidEntity(ent)) return false;
+
+	if (ent >= 1 && ent <= MaxClients)
+	{
+		if (!IsClientInGame(ent) || !IsPlayerAlive(ent)) return false;
+		float orig[3], eye[3];
+		GetClientAbsOrigin(ent, orig);
+		GetClientEyePosition(ent, eye);
+		outPos[0] = (orig[0] + eye[0]) * 0.5;
+		outPos[1] = (orig[1] + eye[1]) * 0.5;
+		outPos[2] = orig[2] + (eye[2] - orig[2]) * 0.68;
+		return true;
+	}
+
+	if (!HasEntProp(ent, Prop_Send, "m_vecOrigin")) return false;
+	GetEntPropVector(ent, Prop_Send, "m_vecOrigin", outPos);
+
+	if (kind == TGT_COMMON || kind == TGT_CLOSE_CI || kind == TGT_COVER_CI || kind == TGT_RIOT_FLANK)
+	{
+		outPos[2] += 44.0;
+	}
+	else if (kind == TGT_WITCH)
+	{
+		outPos[2] += 42.0;
+	}
+	else if (kind == TGT_ROCK && HasEntProp(ent, Prop_Data, "m_vecVelocity"))
+	{
+		float rockVel[3];
+		GetEntPropVector(ent, Prop_Data, "m_vecVelocity", rockVel);
+		outPos[0] += rockVel[0] * 0.045;
+		outPos[1] += rockVel[1] * 0.045;
+		outPos[2] += rockVel[2] * 0.045;
+	}
+	return true;
+}
+
+stock bool BotAI_IsRiotInfected(int ent)
+{
+	if (ent <= MaxClients || !IsValidEntity(ent)) return false;
+	static char model[96];
+	GetEntPropString(ent, Prop_Data, "m_ModelName", model, sizeof(model));
+	return (StrContains(model, "riot", false) != -1);
+}
+
+// Returns dot(riotForwardXY, dirFromRiotToBotXY):
+//   < -0.25 => bot is cleanly behind Riot's UNARMORED back (shoot to kill!)
+//   >= -0.25 => bot is facing Riot's BULLETPROOF front/side armor
+stock float BotAI_GetRiotFrontDot(int riotEnt, const float botPos[3], float outRiotFwd[3], float outRiotRight[3])
+{
+	float riotPos[3], riotAng[3];
+	GetEntPropVector(riotEnt, Prop_Send, "m_vecOrigin", riotPos);
+	GetEntPropVector(riotEnt, Prop_Send, "m_angRotation", riotAng);
+	riotAng[0] = 0.0;
+	riotAng[2] = 0.0;
+	GetAngleVectors(riotAng, outRiotFwd, outRiotRight, NULL_VECTOR);
+
+	float dx = botPos[0] - riotPos[0];
+	float dy = botPos[1] - riotPos[1];
+	float len = SquareRoot(dx * dx + dy * dy);
+	if (len < 1.0) return 1.0;
+
+	return (outRiotFwd[0] * (dx / len) + outRiotFwd[1] * (dy / len));
+}
+
+stock bool BotAI_IsHigherPriorityThanScavenge(int bot)
+{
+	return (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]);
+}
+
+stock bool BotAI_IsHigherPriorityThanFormation(int bot)
+{
+	return (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bScavengeActive[bot] || g_bHordeHoldBot[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]);
+}
+
+// ====================================================================================================
+// Human Line-of-Fire Avoidance Helpers (Never Step Into or Cross a Human Player's Muzzle!)
+// ====================================================================================================
+
+stock bool BotAI_IsHumanHoldingGun(int human)
+{
+	if (!BotAI_IsAliveHuman(human)) return false;
+	if (L4D_IsPlayerPinned(human) || L4D_IsPlayerHangingFromLedge(human)) return false;
+
+	int wpn = GetEntPropEnt(human, Prop_Send, "m_hActiveWeapon");
+	if (wpn <= MaxClients || !IsValidEntity(wpn)) return false;
+
+	if (wpn == GetPlayerWeaponSlot(human, 0)) return true;
+
+	if (wpn == GetPlayerWeaponSlot(human, 1))
+	{
+		char cls[32];
+		GetEntityClassname(wpn, cls, sizeof(cls));
+		return (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0);
+	}
+	return false;
+}
+
+// Projects a world point onto a human player's horizontal aim corridor (returns true if in front & within height band)
+stock bool BotAI_ProjectOntoHumanAim(int human, const float pt[3], float &outAlong, float &outLat, float outFwdXY[2], float outRightXY[2])
+{
+	float hEye[3], hAng[3], fwd3[3];
+	GetClientEyePosition(human, hEye);
+	GetClientEyeAngles(human, hAng);
+	GetAngleVectors(hAng, fwd3, NULL_VECTOR, NULL_VECTOR);
+
+	float lenXY = SquareRoot(fwd3[0] * fwd3[0] + fwd3[1] * fwd3[1]);
+	if (lenXY < 0.15) return false; // Aiming nearly straight up/down
+
+	outFwdXY[0]   = fwd3[0] / lenXY;
+	outFwdXY[1]   = fwd3[1] / lenXY;
+	outRightXY[0] = outFwdXY[1];
+	outRightXY[1] = -outFwdXY[0];
+
+	float rx = pt[0] - hEye[0];
+	float ry = pt[1] - hEye[1];
+
+	outAlong = rx * outFwdXY[0] + ry * outFwdXY[1];
+	outLat   = rx * outRightXY[0] + ry * outRightXY[1];
+
+	if (outAlong < 16.0) return false;
+
+	// Height band check along the actual 3D pitch ray (handles stairs/slopes accurately!)
+	float rayZ = hEye[2] + (fwd3[2] / lenXY) * outAlong;
+	float ptChestZ = pt[2] + 36.0;
+	if (FloatAbs(ptChestZ - rayZ) > 64.0) return false;
+
+	return true;
+}
+
+// Checks whether a target point lands inside a specific human's current firing corridor
+stock bool BotAI_IsPointInHumanFireLine(int human, const float pt[3], float halfWidth = 48.0, float maxDist = 300.0)
+{
+	if (!g_bAvoidFireline || !BotAI_IsHumanHoldingGun(human)) return false;
+
+	float along, lat, fXY[2], rXY[2];
+	if (!BotAI_ProjectOntoHumanAim(human, pt, along, lat, fXY, rXY)) return false;
+	if (along > maxDist || FloatAbs(lat) >= halfWidth) return false;
+
+	float hEye[3], ptChest[3];
+	GetClientEyePosition(human, hEye);
+	ptChest = pt; ptChest[2] += 36.0;
+	return BotAI_HasWorldLOS(human, hEye, ptChest);
+}
+
+// Nudges a planned bot slot (formation / horde wall) sideways out of the human's active aiming corridor!
+// When the human is standing still and NOT firing, keep planned slots steady so panning the mouse never causes bots to fidget!
+stock void BotAI_NudgeSlotOutOfHumanFireLine(int human, float slotPos[3], float halfWidth = 54.0, float maxDist = 320.0)
+{
+	if (!g_bAvoidFireline || !BotAI_IsHumanHoldingGun(human)) return;
+
+	bool firingNow = ((GetGameTime() - g_fHumanLastFire[human]) <= 1.25);
+	if (!firingNow)
+	{
+		float hVel[3];
+		GetEntPropVector(human, Prop_Data, "m_vecVelocity", hVel);
+		if ((hVel[0] * hVel[0] + hVel[1] * hVel[1]) < 4900.0) // < 70 u/s stationary camera look
+		{
+			return;
+		}
+	}
+
+	float along, lat, fXY[2], rXY[2];
+	if (!BotAI_ProjectOntoHumanAim(human, slotPos, along, lat, fXY, rXY)) return;
+	if (along > maxDist || FloatAbs(lat) >= halfWidth) return;
+
+	float hEye[3], ptChest[3];
+	GetClientEyePosition(human, hEye);
+	ptChest = slotPos; ptChest[2] += 36.0;
+	if (!BotAI_HasWorldLOS(human, hEye, ptChest)) return;
+
+	float sideSign = (lat >= 0.0) ? 1.0 : -1.0;
+	float push = (halfWidth + 14.0) - FloatAbs(lat);
+	if (push < 24.0) push = 24.0;
+
+	// Try pushing to the nearer open side first, then the opposite side if blocked by a wall
+	for (int attempt = 0; attempt < 2; attempt++)
+	{
+		float sgn = (attempt == 0) ? sideSign : -sideSign;
+		float cand[3];
+		cand[0] = slotPos[0] + rXY[0] * (sgn * push);
+		cand[1] = slotPos[1] + rXY[1] * (sgn * push);
+		cand[2] = slotPos[2];
+
+		float trS[3], trE[3];
+		trS = slotPos; trS[2] += 36.0;
+		trE = cand;    trE[2] += 36.0;
+		Handle tr = TR_TraceRayFilterEx(trS, trE, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, human);
+		bool hit = TR_DidHit(tr);
+		delete tr;
+
+		if (!hit)
+		{
+			slotPos = cand;
+			return;
+		}
+	}
+}
+
+// Live OnPlayerRunCmd guard: prevents ANY bot movement (formation, horde hold, scavenge, or native AI)
+// from stepping into / crossing a human player's gun line, and smoothly sidesteps (or crouches in 1-lane hallways)!
+stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3], const float angles[3])
+{
+	if (!g_bAvoidFireline || !BotAI_IsAliveBot(bot)) return false;
+	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]) return false;
+	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || BotAI_IsInEndSafeOrEscape(bot)) return false;
+	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerPinned(bot) || L4D_IsPlayerHangingFromLedge(bot)) return false;
+	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
+	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
+
+	float now = GetGameTime();
+	bool inStartSafe = !L4D_HasAnySurvivorLeftSafeArea();
+
+	float botPos[3], botChest[3];
+	GetClientAbsOrigin(bot, botPos);
+	botChest = botPos; botChest[2] += 36.0;
+
+	// Compute bot's current world horizontal movement direction from local vel[0]/vel[1]
+	float yawOnly[3], bFwd[3], bRight[3];
+	yawOnly[0] = 0.0;
+	yawOnly[1] = angles[1];
+	yawOnly[2] = 0.0;
+	GetAngleVectors(yawOnly, bFwd, bRight, NULL_VECTOR);
+
+	float wVx = bFwd[0] * vel[0] + bRight[0] * vel[1];
+	float wVy = bFwd[1] * vel[0] + bRight[1] * vel[1];
+	float moveSpd = SquareRoot(wVx * wVx + wVy * wVy);
+
+	// Predicted position 0.25s ahead along current movement vector (at least 48u probe when moving)
+	float predPos[3];
+	predPos = botPos;
+	if (moveSpd > 25.0)
+	{
+		float stepDist = moveSpd * 0.26;
+		if (stepDist < 48.0) stepDist = 48.0;
+		if (stepDist > 90.0) stepDist = 90.0;
+		predPos[0] += (wVx / moveSpd) * stepDist;
+		predPos[1] += (wVy / moveSpd) * stepDist;
+	}
+
+	for (int h = 1; h <= MaxClients; h++)
+	{
+		if (!BotAI_IsHumanHoldingGun(h)) continue;
+
+		bool firingNow = ((now - g_fHumanLastFire[h]) <= 1.25);
+		if ((inStartSafe || BotAI_IsInEndSafeOrEscape(h)) && !firingNow) continue; // Don't block bots entering saferoom/rescue vehicle when human is just looking out the door!
+
+		float maxDist = firingNow ? 420.0 : 260.0;
+		float corrW   = firingNow ? 46.0  : 38.0;
+
+		float along, lat, fXY[2], rXY[2];
+		bool curInFront = BotAI_ProjectOntoHumanAim(h, botPos, along, lat, fXY, rXY);
+
+		// CASE 1: Bot is ALREADY inside the human's firing corridor!
+		// Only push a stationary bot aside if the human is ACTUALLY firing (don't make settled bots dance when human just looks around)!
+		if (curInFront && along <= maxDist && FloatAbs(lat) < corrW)
+		{
+			if (!firingNow && moveSpd <= 30.0) continue;
+
+			float hEye[3];
+			GetClientEyePosition(h, hEye);
+			if (!BotAI_HasWorldLOS(h, hEye, botChest)) continue;
+
+			// Choose shorter open lateral exit direction (flip if blocked by wall!)
+			float exitSign = (lat >= 0.0) ? 1.0 : -1.0;
+			if (FloatAbs(lat) < 4.0) exitSign = ((bot % 2) == 0) ? 1.0 : -1.0;
+
+			float endA[3], endB[3];
+			endA[0] = botChest[0] + rXY[0] * (exitSign * 48.0);
+			endA[1] = botChest[1] + rXY[1] * (exitSign * 48.0);
+			endA[2] = botChest[2];
+
+			Handle trA = TR_TraceRayFilterEx(botChest, endA, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+			bool hitA = TR_DidHit(trA);
+			delete trA;
+
+			if (!hitA)
+			{
+				float evVx = rXY[0] * (exitSign * 225.0);
+				float evVy = rXY[1] * (exitSign * 225.0);
+				vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
+				vel[1] = evVx * bRight[0] + evVy * bRight[1];
+				buttons &= ~IN_DUCK;
+				return true;
+			}
+
+			endB[0] = botChest[0] - rXY[0] * (exitSign * 48.0);
+			endB[1] = botChest[1] - rXY[1] * (exitSign * 48.0);
+			endB[2] = botChest[2];
+
+			Handle trB = TR_TraceRayFilterEx(botChest, endB, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+			bool hitB = TR_DidHit(trB);
+			delete trB;
+
+			if (!hitB)
+			{
+				float evVx = -rXY[0] * (exitSign * 225.0);
+				float evVy = -rXY[1] * (exitSign * 225.0);
+				vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
+				vel[1] = evVx * bRight[0] + evVy * bRight[1];
+				buttons &= ~IN_DUCK;
+				return true;
+			}
+
+			// Narrow 1-person doorway/hallway blocked on BOTH sides -> crouch so human can shoot cleanly overhead!
+			if (along >= 32.0 && along <= 260.0 && !BotAI_HasLivingCommonWithin(botPos, 6400.0))
+			{
+				vel[0] = 0.0;
+				vel[1] = 0.0;
+				buttons |= IN_DUCK;
+				return true;
+			}
+			continue;
+		}
+
+		// CASE 2: Bot is outside the firing corridor, check if its current movement is ABOUT TO STEP INTO / CROSS it!
+		if (moveSpd <= 25.0) continue;
+
+		float pAlong, pLat, pfXY[2], prXY[2];
+		if (!BotAI_ProjectOntoHumanAim(h, predPos, pAlong, pLat, pfXY, prXY)) continue;
+		if (pAlong > maxDist) continue;
+
+		bool entering = (FloatAbs(pLat) < (corrW + 6.0));
+		bool crossing = (curInFront && (lat * pLat < 0.0));
+		if (!entering && !crossing) continue;
+
+		float hEye[3];
+		GetClientEyePosition(h, hEye);
+		if (!BotAI_HasWorldLOS(h, hEye, botChest)) continue;
+
+		// Decompose world movement into parallel (along aim) and perpendicular (across aim) components
+		float vAlong = wVx * pfXY[0] + wVy * pfXY[1];
+		float vLat   = wVx * prXY[0] + wVy * prXY[1];
+
+		// Cancel any velocity component pushing the bot INTO the human's firing corridor!
+		float sideRef = curInFront ? lat : pLat;
+		if (sideRef >= 0.0 && vLat < 0.0) vLat = 0.0;
+		else if (sideRef < 0.0 && vLat > 0.0) vLat = 0.0;
+
+		// If the bot wanted to cross straight across the human's muzzle, route smoothly BEHIND the human's back instead!
+		if (curInFront && along < 240.0 && FloatAbs(vAlong) < 110.0)
+		{
+			vAlong = -185.0; // Step behind the human's back to cross safely!
+		}
+
+		float safeVx = pfXY[0] * vAlong + prXY[0] * vLat;
+		float safeVy = pfXY[1] * vAlong + prXY[1] * vLat;
+
+		vel[0] = safeVx * bFwd[0]   + safeVy * bFwd[1];
+		vel[1] = safeVx * bRight[0] + safeVy * bRight[1];
+		return true;
+	}
+
+	return false;
+}

@@ -1,0 +1,1537 @@
+// ====================================================================================================
+// Module 9: Tactical Horde Defense (Room/Wall-Corner Hold + Open-Ground Formation) & Predictive Grenades
+// ====================================================================================================
+
+#define GREN_NONE 0
+#define GREN_MOLO 1
+#define GREN_PIPE 2
+#define GREN_BILE 3
+
+#define HORDE_MAX_CI 112
+
+ConVar g_hHordeDefEnable;
+ConVar g_hHordeSearchRange;
+ConVar g_hHordeGrenadeEnable;
+ConVar g_hHordeGrenadeCD;
+ConVar g_hHordeGrenadeMinMob;
+ConVar g_hHordeSaveMoloTank;
+
+bool  g_bHordeDefEnable     = true;
+float g_fHordeSearchRange   = 160.0;
+bool  g_bHordeGrenadeEnable = true;
+float g_fHordeGrenadeCD     = 15.0;
+int   g_iHordeGrenadeMinMob = 8;
+bool  g_bHordeSaveMoloTank  = true;
+
+// Global Horde State
+float g_fHordeStartTime       = 0.0;
+float g_fHordeActiveUntil     = 0.0;
+float g_fHordeNextGrenadeTime = 0.0;
+float g_fHordeNextTankMoloTime= 0.0;
+
+// Per-Leader Defensive Anchor State
+bool  g_bHordeLeaderHasHold[MAXPLAYERS + 1];
+bool  g_bHordeLeaderIsIndoor[MAXPLAYERS + 1];
+float g_fHordeLeaderAnchor[MAXPLAYERS + 1][3];
+float g_fHordeLeaderWatchYaw[MAXPLAYERS + 1];
+float g_fHordeLeaderEvalPos[MAXPLAYERS + 1][3];
+float g_fHordeLeaderNextEval[MAXPLAYERS + 1];
+
+// Per-Bot Defense Slot & Grenade Throw State
+float g_fHordeBotSlotPos[MAXPLAYERS + 1][3];
+float g_fHordeBotWatchYaw[MAXPLAYERS + 1];
+bool  g_bHordeBotStrafe[MAXPLAYERS + 1];
+bool  g_bHordeBotMoving[MAXPLAYERS + 1];
+float g_fHordeBotLastMove[MAXPLAYERS + 1];
+
+float g_fHordeThrowStart[MAXPLAYERS + 1];
+float g_fHordeThrowLastUse[MAXPLAYERS + 1];
+float g_fHordeThrowAng[MAXPLAYERS + 1][3];
+int   g_iHordeThrowType[MAXPLAYERS + 1];
+bool  g_bHordeThrowReleased[MAXPLAYERS + 1];
+
+Handle g_hHordeTimer = null;
+
+void Horde_Init()
+{
+	g_hHordeDefEnable     = CreateConVar("l4d2_bot_ai_horde_defense", "1", "[尸潮战术] 0=关闭, 1=刷尸潮时跟随人类玩家当前位置防守(人在房间/墙角/掩体旁则同贴该墙防守，在空旷处则按队形防守，不擅自离队找掩体)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hHordeSearchRange   = CreateConVar("l4d2_bot_ai_horde_search_range", "160.0", "[尸潮战术] 检测人类玩家身旁是否有墙面/房间/掩体的贴靠判定半径(仅围绕人类当前所在位置，不跑远找掩体)", FCVAR_NOTIFY, true, 90.0, true, 300.0);
+	g_hHordeGrenadeEnable = CreateConVar("l4d2_bot_ai_horde_grenade", "1", "[尸潮投掷] 0=关闭, 1=仅在尸潮或队友被尸潮围困时预判丢向刷怪方向/尸潮聚集点(绝不乱丢)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hHordeGrenadeCD     = CreateConVar("l4d2_bot_ai_horde_grenade_cd", "15.0", "[尸潮投掷] 全队两次AI投掷手雷的最短冷却间隔(秒)", FCVAR_NOTIFY, true, 5.0, true, 60.0);
+	g_hHordeGrenadeMinMob = CreateConVar("l4d2_bot_ai_horde_grenade_min_mob", "8", "[尸潮投掷] 触发尸潮投掷所需的冲锋尸潮最少小怪数量", FCVAR_NOTIFY, true, 4.0, true, 30.0);
+	g_hHordeSaveMoloTank  = CreateConVar("l4d2_bot_ai_horde_save_molo_tank", "1", "[尸潮投掷] 0=关闭, 1=本关Tank未出现或未死亡前(及终关)保留燃烧瓶专用于烧Tank，见到Tank主动丢火瓶", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+
+	g_hHordeDefEnable.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeSearchRange.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeGrenadeEnable.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeGrenadeCD.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeGrenadeMinMob.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeSaveMoloTank.AddChangeHook(Horde_OnCvarChanged);
+}
+
+void Horde_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+	Horde_RefreshCvars();
+}
+
+void Horde_RefreshCvars()
+{
+	g_bHordeDefEnable     = g_hHordeDefEnable.BoolValue;
+	g_fHordeSearchRange   = g_hHordeSearchRange.FloatValue;
+	g_bHordeGrenadeEnable = g_hHordeGrenadeEnable.BoolValue;
+	g_fHordeGrenadeCD     = g_hHordeGrenadeCD.FloatValue;
+	g_iHordeGrenadeMinMob = g_hHordeGrenadeMinMob.IntValue;
+	g_bHordeSaveMoloTank  = g_hHordeSaveMoloTank.BoolValue;
+}
+
+void Horde_StartTimer()
+{
+	delete g_hHordeTimer;
+	g_hHordeTimer = CreateTimer(0.45, Horde_Timer_Tick, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+void Horde_StopTimer()
+{
+	delete g_hHordeTimer;
+}
+
+void Horde_ClearBot(int client, bool issueReset)
+{
+	if (client <= 0 || client > MaxClients) return;
+
+	bool wasMoving = g_bHordeBotMoving[client];
+	g_bHordeHoldBot[client]        = false;
+	g_bHordeBotStrafe[client]      = false;
+	g_bHordeBotMoving[client]      = false;
+	g_fHordeBotLastMove[client]    = 0.0;
+	g_bHordeThrowing[client]       = false;
+	g_fHordeThrowStart[client]     = 0.0;
+	g_fHordeThrowLastUse[client]   = 0.0;
+	g_iHordeThrowType[client]      = GREN_NONE;
+	g_bHordeThrowReleased[client]  = false;
+	g_bHordeLeaderHasHold[client]  = false;
+	g_bHordeLeaderIsIndoor[client] = false;
+	g_fHordeLeaderNextEval[client] = 0.0;
+
+	if (issueReset && wasMoving && BotAI_IsAliveBot(client) && !g_bHazardEscaping[client] && !g_bFormationRescuing[client] && !g_bTriggerActive[client])
+	{
+		L4D2_CommandABot(client, 0, BOT_CMD_RESET);
+	}
+}
+
+void Horde_ClearAllHolds(bool issueReset)
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		g_bHordeLeaderHasHold[i]  = false;
+		g_bHordeLeaderIsIndoor[i] = false;
+		g_fHordeLeaderNextEval[i] = 0.0;
+
+		bool wasMoving = g_bHordeBotMoving[i];
+		g_bHordeHoldBot[i]     = false;
+		g_bHordeBotStrafe[i]   = false;
+		g_bHordeBotMoving[i]   = false;
+		g_fHordeBotLastMove[i] = 0.0;
+
+		if (issueReset && wasMoving && BotAI_IsAliveBot(i) && !g_bHazardEscaping[i] && !g_bFormationRescuing[i] && !g_bTriggerActive[i])
+		{
+			L4D2_CommandABot(i, 0, BOT_CMD_RESET);
+		}
+	}
+}
+
+void Horde_ResetAll(bool issueReset)
+{
+	g_bHordeActive           = false;
+	g_fHordeStartTime        = 0.0;
+	g_fHordeActiveUntil      = 0.0;
+	g_fHordeNextGrenadeTime  = 0.0;
+	g_fHordeNextTankMoloTime = 0.0;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		Horde_ClearBot(i, issueReset);
+	}
+}
+
+void Horde_NotifyHorde(float duration = 18.0)
+{
+	if (!L4D_HasAnySurvivorLeftSafeArea()) return;
+
+	float now = GetGameTime();
+	if (!g_bHordeActive)
+	{
+		g_bHordeActive    = true;
+		g_fHordeStartTime = now;
+		// Force immediate cover evaluation on next tick!
+		for (int i = 1; i <= MaxClients; i++) g_fHordeLeaderNextEval[i] = 0.0;
+	}
+	if ((now + duration) > g_fHordeActiveUntil)
+	{
+		g_fHordeActiveUntil = now + duration;
+	}
+}
+
+bool Horde_HasAnyAliveTank()
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsClientInGame(i) && GetClientTeam(i) == TEAM_INFECTED && IsPlayerAlive(i)
+			&& GetEntProp(i, Prop_Send, "m_isGhost") == 0
+			&& GetEntProp(i, Prop_Send, "m_zombieClass") == ZOMBIE_TANK)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// Reserve Molotovs strictly for Tanks until this chapter's Tank has spawned AND died (and ALWAYS on Finales)!
+bool Horde_ShouldReserveMolotovForTank()
+{
+	if (!g_bHordeSaveMoloTank) return false;
+	if (L4D_IsMissionFinalMap()) return true;
+	if (Horde_HasAnyAliveTank()) return true;
+	if (g_iRoundTankSpawnedCount <= 0) return true;
+	if (g_iRoundTankKilledCount < g_iRoundTankSpawnedCount) return true;
+	return false;
+}
+
+bool Horde_HasTankNear(const float pos[3], float maxRange)
+{
+	float limSqr = maxRange * maxRange;
+	float tPos[3];
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsClientInGame(i) && GetClientTeam(i) == TEAM_INFECTED && IsPlayerAlive(i)
+			&& GetEntProp(i, Prop_Send, "m_isGhost") == 0
+			&& GetEntProp(i, Prop_Send, "m_zombieClass") == ZOMBIE_TANK)
+		{
+			GetClientAbsOrigin(i, tPos);
+			if (GetVectorDistance(pos, tPos, true) <= limSqr) return true;
+		}
+	}
+	return false;
+}
+
+bool Horde_HasActiveDistractionGrenade()
+{
+	if (FindEntityByClassname(-1, "pipe_bomb_projectile") != -1) return true;
+	if (FindEntityByClassname(-1, "vomitjar_projectile") != -1) return true;
+	return false;
+}
+
+bool Horde_HasActiveFireNear(const float pos[3], float radius)
+{
+	float limSqr = radius * radius;
+	float fPos[3];
+	int ent = -1;
+	while ((ent = FindEntityByClassname(ent, "inferno")) != -1)
+	{
+		if (IsValidEntity(ent) && HasEntProp(ent, Prop_Send, "m_vecOrigin"))
+		{
+			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", fPos);
+			if (GetVectorDistance(pos, fPos, true) <= limSqr) return true;
+		}
+	}
+	ent = -1;
+	while ((ent = FindEntityByClassname(ent, "molotov_projectile")) != -1)
+	{
+		if (IsValidEntity(ent)) return true; // Another molotov already in flight!
+	}
+	return false;
+}
+
+int Horde_GetBotGrenadeType(int bot)
+{
+	int slot2 = GetPlayerWeaponSlot(bot, 2);
+	if (slot2 <= MaxClients || !IsValidEntity(slot2)) return GREN_NONE;
+
+	char cls[40];
+	GetEntityClassname(slot2, cls, sizeof(cls));
+	if (strcmp(cls, "weapon_molotov") == 0)   return GREN_MOLO;
+	if (strcmp(cls, "weapon_pipe_bomb") == 0) return GREN_PIPE;
+	if (strcmp(cls, "weapon_vomitjar") == 0)  return GREN_BILE;
+	return GREN_NONE;
+}
+
+bool Horde_IsBotFreeToThrow(int bot)
+{
+	if (!BotAI_IsAliveBot(bot)) return false;
+	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot)) return false;
+	if (L4D_IsInLastCheckpoint(bot)) return false;
+	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
+	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
+	if (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot]) return false;
+	if (g_iCombatTargetKind[bot] == TGT_PIN_SI || g_iCombatTargetKind[bot] == TGT_BOOMER_SHV || g_iCombatTargetKind[bot] == TGT_LEAP_SI) return false;
+	return true;
+}
+
+// Computes safe parabolic throw angles (pitch/yaw ONLY, zero roll!) with ceiling/doorframe clearance check!
+bool Horde_ComputeSafeThrowAngles(int bot, const float botEye[3], const float targetPos[3], float outAng[3])
+{
+	float aimEnd[3];
+	aimEnd[0] = targetPos[0];
+	aimEnd[1] = targetPos[1];
+	aimEnd[2] = targetPos[2] + 24.0;
+
+	float dXY = BotAI_GetDistXY(botEye, aimEnd);
+	if (dXY < 160.0 || dXY > 940.0) return false;
+
+	float dir[3], baseAng[3];
+	MakeVectorFromPoints(botEye, aimEnd, dir);
+	GetVectorAngles(dir, baseAng);
+
+	// Try elevated arc first, then flat doorway throw if indoors under low ceiling/doorframe
+	float lifts[2];
+	float highLift = dXY * 0.022;
+	if (highLift < 4.5) highLift = 4.5;
+	if (highLift > 19.0) highLift = 19.0;
+	lifts[0] = highLift;
+	lifts[1] = 3.0;
+
+	for (int k = 0; k < 2; k++)
+	{
+		float lift = lifts[k];
+		float apexBoost = (k == 0) ? (dXY * 0.085) : 14.0;
+		if (apexBoost > 90.0) apexBoost = 90.0;
+
+		float mid[3];
+		mid[0] = (botEye[0] + aimEnd[0]) * 0.5;
+		mid[1] = (botEye[1] + aimEnd[1]) * 0.5;
+		mid[2] = ((botEye[2] + aimEnd[2]) * 0.5) + apexBoost;
+
+		Handle tr1 = TR_TraceRayFilterEx(botEye, mid, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, bot);
+		bool hit1 = TR_DidHit(tr1);
+		delete tr1;
+		if (hit1) continue;
+
+		Handle tr2 = TR_TraceRayFilterEx(mid, aimEnd, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, bot);
+		bool hit2 = TR_DidHit(tr2);
+		delete tr2;
+		if (hit2) continue;
+
+		// Also verify immediate 70u throw launch path isn't blocked by a close prop/pillar/teammate's back!
+		float testAng[3], fwd[3], nearPt[3];
+		testAng[0] = baseAng[0] - lift;
+		if (testAng[0] < -48.0) testAng[0] = -48.0;
+		if (testAng[0] > 35.0)  testAng[0] = 35.0;
+		testAng[1] = baseAng[1];
+		testAng[2] = 0.0;
+
+		GetAngleVectors(testAng, fwd, NULL_VECTOR, NULL_VECTOR);
+		nearPt[0] = botEye[0] + fwd[0] * 72.0;
+		nearPt[1] = botEye[1] + fwd[1] * 72.0;
+		nearPt[2] = botEye[2] + fwd[2] * 72.0;
+
+		Handle trNear = TR_TraceRayFilterEx(botEye, nearPt, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+		bool hitNear = TR_DidHit(trNear);
+		delete trNear;
+		if (hitNear) continue;
+
+		outAng = testAng;
+		return true;
+	}
+
+	return false;
+}
+
+// Predicts where the horde is spawning / pouring in from so grenades burn the choke or lure the entire stream!
+bool Horde_PredictThrowTarget(int bot, const float botPos[3], const float botEye[3], int grenType,
+	const float ciPos[HORDE_MAX_CI][3], const float ciVel[HORDE_MAX_CI][3], const bool ciRush[HORDE_MAX_CI], int ciCount,
+	int trappedClient, int pendingMob, float outTargetPos[3], float outThrowAng[3])
+{
+	int minCluster = (trappedClient > 0 || pendingMob >= 10) ? 3 : 4;
+	float trappedPos[3];
+	if (trappedClient > 0) GetClientAbsOrigin(trappedClient, trappedPos);
+
+	int bestIdx = -1;
+	float bestScore = -999999.0;
+	float bestCenter[3], bestVel[3];
+
+	for (int i = 0; i < ciCount; i++)
+	{
+		if (!ciRush[i] && trappedClient <= 0) continue;
+
+		float dBot = GetVectorDistance(botPos, ciPos[i]);
+		if (dBot < 160.0 || dBot > 980.0) continue;
+
+		// Count neighbors within 220u to locate the densest incoming horde stream!
+		int clusterCnt = 0;
+		float sumPos[3] = { 0.0, 0.0, 0.0 };
+		float sumVel[3] = { 0.0, 0.0, 0.0 };
+
+		for (int j = 0; j < ciCount; j++)
+		{
+			if (!ciRush[j] && trappedClient <= 0) continue;
+			if (GetVectorDistance(ciPos[i], ciPos[j], true) <= 48400.0) // 220^2
+			{
+				clusterCnt++;
+				sumPos[0] += ciPos[j][0];
+				sumPos[1] += ciPos[j][1];
+				sumPos[2] += ciPos[j][2];
+				sumVel[0] += ciVel[j][0];
+				sumVel[1] += ciVel[j][1];
+			}
+		}
+
+		if (clusterCnt < minCluster) continue;
+
+		float cPos[3], cVel[3];
+		float inv = 1.0 / float(clusterCnt);
+		cPos[0] = sumPos[0] * inv;
+		cPos[1] = sumPos[1] * inv;
+		cPos[2] = sumPos[2] * inv;
+		cVel[0] = sumVel[0] * inv;
+		cVel[1] = sumVel[1] * inv;
+		cVel[2] = 0.0;
+
+		// Sweet-spot scoring: dense incoming horde stream 280u~720u away (or swarming trapped teammate)
+		float score = float(clusterCnt) * 140.0;
+		if (dBot >= 260.0 && dBot <= 720.0) score += 220.0;
+		else score -= FloatAbs(dBot - 480.0) * 0.45;
+
+		if (trappedClient > 0)
+		{
+			float dTrap = GetVectorDistance(cPos, trappedPos);
+			if (dTrap <= 360.0) score += (360.0 - dTrap) * 0.9;
+		}
+
+		if (score > bestScore)
+		{
+			bestScore  = score;
+			bestIdx    = i;
+			bestCenter = cPos;
+			bestVel    = cVel;
+		}
+	}
+
+	if (bestIdx == -1) return false;
+
+	float aimPos[3];
+	aimPos = bestCenter;
+
+	// Direction FROM bot TO horde cluster (points back toward where the horde is spawning from!)
+	float awayX = bestCenter[0] - botPos[0];
+	float awayY = bestCenter[1] - botPos[1];
+	float awayLen = SquareRoot(awayX * awayX + awayY * awayY);
+	if (awayLen > 1.0)
+	{
+		awayX /= awayLen;
+		awayY /= awayLen;
+	}
+
+	if (grenType == GREN_MOLO)
+	{
+		// Molotov: lead slightly along incoming horde velocity (or push back if close) to ignite the choke/spawn funnel!
+		float leadX = bestVel[0] * 0.45;
+		float leadY = bestVel[1] * 0.45;
+		float leadLen = SquareRoot(leadX * leadX + leadY * leadY);
+		if (leadLen > 110.0)
+		{
+			leadX = (leadX / leadLen) * 110.0;
+			leadY = (leadY / leadLen) * 110.0;
+		}
+
+		aimPos[0] = bestCenter[0] + leadX;
+		aimPos[1] = bestCenter[1] + leadY;
+
+		// If leading moved too close to any survivor, push back along spawn direction so we burn the funnel safely!
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 250.0))
+		{
+			aimPos[0] = bestCenter[0] + awayX * 130.0;
+			aimPos[1] = bestCenter[1] + awayY * 130.0;
+		}
+
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 250.0)) return false;
+		if (Horde_HasActiveFireNear(aimPos, 200.0)) return false;
+	}
+	else if (grenType == GREN_BILE)
+	{
+		// Bile Jar: project DEEPER toward the horde spawn source so newly spawned zombies + front wave pile up far away!
+		aimPos[0] = bestCenter[0] + awayX * 150.0;
+		aimPos[1] = bestCenter[1] + awayY * 150.0;
+
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 230.0))
+		{
+			aimPos[0] = bestCenter[0] + awayX * 260.0;
+			aimPos[1] = bestCenter[1] + awayY * 260.0;
+		}
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 220.0)) return false;
+	}
+	else if (grenType == GREN_PIPE)
+	{
+		// Pipe Bomb: land in swarm / pull horde off trapped teammate without exploding on survivors!
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 175.0))
+		{
+			aimPos[0] = bestCenter[0] + awayX * 220.0;
+			aimPos[1] = bestCenter[1] + awayY * 220.0;
+		}
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 160.0)) return false;
+	}
+
+	// Snap aimPos Z down onto ground floor so grenades don't aim into midair
+	float flStart[3], flEnd[3];
+	flStart = aimPos; flStart[2] += 48.0;
+	flEnd   = aimPos; flEnd[2]   -= 140.0;
+	Handle trFloor = TR_TraceRayFilterEx(flStart, flEnd, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, bot);
+	if (TR_DidHit(trFloor))
+	{
+		TR_GetEndPosition(aimPos, trFloor);
+	}
+	delete trFloor;
+
+	float finalDist = GetVectorDistance(botPos, aimPos);
+	if (finalDist < 190.0 || finalDist > 920.0) return false;
+
+	if (!Horde_ComputeSafeThrowAngles(bot, botEye, aimPos, outThrowAng))
+	{
+		return false;
+	}
+
+	outTargetPos = aimPos;
+	return true;
+}
+
+// Actively throws ONE safe parabolic Molotov at a visible, un-ignited Tank!
+void Horde_TryTankMolotov(float now)
+{
+	if (!g_bHordeGrenadeEnable || !g_bHordeSaveMoloTank || now < g_fHordeNextTankMoloTime) return;
+
+	int targetTank = 0;
+	float tankPos[3], tankVel[3], tankChest[3];
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_INFECTED || !IsPlayerAlive(i)) continue;
+		if (GetEntProp(i, Prop_Send, "m_isGhost") != 0) continue;
+		if (GetEntProp(i, Prop_Send, "m_zombieClass") != ZOMBIE_TANK) continue;
+		if ((GetEntityFlags(i) & FL_ONFIRE) != 0) continue; // Already burning!
+
+		GetClientAbsOrigin(i, tankPos);
+		if (Horde_HasActiveFireNear(tankPos, 200.0)) continue; // Already fire / molotov in flight near Tank!
+
+		targetTank = i;
+		GetEntPropVector(i, Prop_Data, "m_vecVelocity", tankVel);
+		tankChest = tankPos;
+		tankChest[2] += 48.0;
+		break;
+	}
+
+	if (targetTank <= 0) return;
+
+	// Predict Tank landing point slightly ahead along its horizontal velocity
+	float leadX = tankVel[0] * 0.35;
+	float leadY = tankVel[1] * 0.35;
+	float leadLen = SquareRoot(leadX * leadX + leadY * leadY);
+	if (leadLen > 110.0)
+	{
+		leadX = (leadX / leadLen) * 110.0;
+		leadY = (leadY / leadLen) * 110.0;
+	}
+
+	float aimPos[3];
+	aimPos[0] = tankPos[0] + leadX;
+	aimPos[1] = tankPos[1] + leadY;
+	aimPos[2] = tankPos[2];
+
+	// Snap aimPos to floor under predicted point
+	float flStart[3], flEnd[3];
+	flStart = aimPos; flStart[2] += 48.0;
+	flEnd   = aimPos; flEnd[2]   -= 140.0;
+	Handle trFloor = TR_TraceRayFilterEx(flStart, flEnd, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, targetTank);
+	if (TR_DidHit(trFloor)) TR_GetEndPosition(aimPos, trFloor);
+	delete trFloor;
+
+	// Never ignite a teammate standing right beside the Tank!
+	if (BotAI_IsAnySurvivorCloseTo(aimPos, 210.0)) return;
+
+	int bestBot = 0;
+	float bestScore = -999999.0;
+	float bestThrowAng[3];
+	float botPos[3], botEye[3], throwAng[3];
+
+	for (int bot = 1; bot <= MaxClients; bot++)
+	{
+		if (!Horde_IsBotFreeToThrow(bot)) continue;
+		if (Horde_GetBotGrenadeType(bot) != GREN_MOLO) continue;
+
+		GetClientAbsOrigin(bot, botPos);
+		GetClientEyePosition(bot, botEye);
+
+		float dist = GetVectorDistance(botPos, aimPos);
+		if (dist < 220.0 || dist > 900.0) continue;
+		if (BotAI_HasLivingCommonWithin(botPos, 7225.0)) continue; // 85u point-blank zombie
+		if (!BotAI_HasSightLOS(bot, botEye, tankChest, targetTank)) continue;
+
+		if (!Horde_ComputeSafeThrowAngles(bot, botEye, aimPos, throwAng)) continue;
+
+		float score = 500.0 - FloatAbs(dist - 460.0) * 0.4;
+		if (score > bestScore)
+		{
+			bestScore    = score;
+			bestBot      = bot;
+			bestThrowAng = throwAng;
+		}
+	}
+
+	if (bestBot > 0)
+	{
+		g_bHordeThrowing[bestBot]      = true;
+		g_fHordeThrowStart[bestBot]    = now;
+		g_iHordeThrowType[bestBot]     = GREN_MOLO;
+		g_fHordeThrowAng[bestBot]      = bestThrowAng;
+		g_bHordeThrowReleased[bestBot] = false;
+		g_fHordeNextTankMoloTime       = now + 6.5;
+		if (g_fHordeNextGrenadeTime < now + 4.0) g_fHordeNextGrenadeTime = now + 4.0;
+
+		g_bHordeBotStrafe[bestBot] = false;
+		if (g_bHordeBotMoving[bestBot])
+		{
+			g_bHordeBotMoving[bestBot] = false;
+			L4D2_CommandABot(bestBot, 0, BOT_CMD_RESET);
+		}
+		FakeClientCommand(bestBot, "use weapon_molotov");
+	}
+}
+
+void Horde_TryPredictiveGrenade(float now, const float ciPos[HORDE_MAX_CI][3], const float ciVel[HORDE_MAX_CI][3],
+	const bool ciRush[HORDE_MAX_CI], int ciCount, int rushCount, int pendingMob, bool anyBiled, int trappedClient)
+{
+	if (!g_bHordeGrenadeEnable || now < g_fHordeNextGrenadeTime) return;
+	if (!g_bHordeActive && trappedClient <= 0) return;
+	if (Horde_HasActiveDistractionGrenade()) return;
+
+	bool reserveMolo = Horde_ShouldReserveMolotovForTank();
+
+	// If no teammate is trapped, wait 1.4s after horde start so the horde spawn stream reveals its direction!
+	if (trappedClient <= 0)
+	{
+		if ((now - g_fHordeStartTime) < 1.4) return;
+		bool enoughMob = (rushCount >= g_iHordeGrenadeMinMob
+			|| (pendingMob >= 10 && rushCount >= 4)
+			|| (anyBiled && rushCount >= 5));
+		if (!enoughMob) return;
+	}
+
+	int bestBot = 0;
+	int bestGrenType = GREN_NONE;
+	float bestBotScore = -999999.0;
+	float bestThrowAng[3];
+
+	float botPos[3], botEye[3], targetPos[3], throwAng[3];
+
+	for (int bot = 1; bot <= MaxClients; bot++)
+	{
+		if (!Horde_IsBotFreeToThrow(bot)) continue;
+
+		int gType = Horde_GetBotGrenadeType(bot);
+		if (gType == GREN_NONE) continue;
+		if (gType == GREN_MOLO && reserveMolo) continue; // Save Molotov for Tank!
+
+		GetClientAbsOrigin(bot, botPos);
+		GetClientEyePosition(bot, botEye);
+
+		// Don't switch to grenade if a zombie is literally slapping the bot's face right now
+		if (BotAI_HasLivingCommonWithin(botPos, 8100.0)) continue; // 90^2
+
+		if (!Horde_PredictThrowTarget(bot, botPos, botEye, gType, ciPos, ciVel, ciRush, ciCount, trappedClient, pendingMob, targetPos, throwAng))
+		{
+			continue;
+		}
+
+		float prioScore = 0.0;
+		if (trappedClient > 0 || anyBiled)
+		{
+			// Rescuing trapped / biled teammate: Pipe Bomb > Bile Jar > safe-choke Molotov
+			if (gType == GREN_PIPE)      prioScore = 300.0;
+			else if (gType == GREN_BILE) prioScore = 220.0;
+			else                         prioScore = 100.0;
+		}
+		else
+		{
+			// Incoming horde wave: Molotov (burn spawn choke!) > Pipe Bomb > Bile Jar
+			if (gType == GREN_MOLO)      prioScore = 300.0;
+			else if (gType == GREN_PIPE) prioScore = 220.0;
+			else                         prioScore = 180.0;
+		}
+
+		float dist = GetVectorDistance(botPos, targetPos);
+		prioScore -= FloatAbs(dist - 460.0) * 0.2;
+
+		if (prioScore > bestBotScore)
+		{
+			bestBotScore = prioScore;
+			bestBot      = bot;
+			bestGrenType = gType;
+			bestThrowAng = throwAng;
+		}
+	}
+
+	if (bestBot > 0)
+	{
+		g_bHordeThrowing[bestBot]      = true;
+		g_fHordeThrowStart[bestBot]    = now;
+		g_iHordeThrowType[bestBot]     = bestGrenType;
+		g_fHordeThrowAng[bestBot]      = bestThrowAng;
+		g_bHordeThrowReleased[bestBot] = false;
+		g_fHordeNextGrenadeTime        = now + g_fHordeGrenadeCD;
+
+		// Release movement overrides while throwing
+		g_bHordeBotStrafe[bestBot] = false;
+		if (g_bHordeBotMoving[bestBot])
+		{
+			g_bHordeBotMoving[bestBot] = false;
+			L4D2_CommandABot(bestBot, 0, BOT_CMD_RESET);
+		}
+
+		if (bestGrenType == GREN_MOLO)      FakeClientCommand(bestBot, "use weapon_molotov");
+		else if (bestGrenType == GREN_PIPE) FakeClientCommand(bestBot, "use weapon_pipe_bomb");
+		else if (bestGrenType == GREN_BILE) FakeClientCommand(bestBot, "use weapon_vomitjar");
+	}
+}
+
+// ====================================================================================================
+// Smart Horde Defensive Positioning (Strictly Follows Human Player's Position!):
+//   - Human in room / by wall / in corner / behind solid cover -> bots hug THAT SAME wall/corner right beside human!
+//   - Human in open ground -> bots NEVER run off to hunt cover; they defend right around human in !formation!
+//   - All-bot team (0 alive humans) -> bot leader picks a nearby room/wall corner within 280u.
+// ====================================================================================================
+
+bool Horde_IsPosUnderCeiling(int ignoreClient, const float pos[3])
+{
+	float s[3], e[3];
+	s = pos; s[2] += 42.0;
+	e = pos; e[2] += 225.0;
+
+	Handle tr = TR_TraceRayFilterEx(s, e, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, ignoreClient);
+	bool hit = TR_DidHit(tr);
+	delete tr;
+	return hit;
+}
+
+// Evaluates ONLY the terrain immediately around candPos (i.e. right where the human player stands!)
+bool Horde_EvaluateSpotGeometry(int leader, const float candPos[3], float wallCheckDist,
+	float outHoldPos[3], float &outWatchYaw, float &outWallYaw, bool &outIsIndoor, float &outScore)
+{
+	outScore    = -999999.0;
+	outIsIndoor = false;
+
+	Address area = L4D_GetNearestNavArea(candPos, 120.0, true, false, false, TEAM_SURVIVOR);
+	if (area != Address_Null && Hazard_IsNavAreaDamaging(area)) return false;
+
+	float probe[3];
+	probe[0] = candPos[0];
+	probe[1] = candPos[1];
+	probe[2] = candPos[2] + 42.0;
+
+	float rayLen = wallCheckDist + 15.0;
+	float closeLim = wallCheckDist * 0.80;
+
+	// 8 radial rays (every 45 deg) checking walls, closed doors, trucks, containers & solid cover around human's spot
+	float hitDist[8];
+	bool blocked[8];
+	float rayEnd[3];
+
+	for (int d = 0; d < 8; d++)
+	{
+		float rad = DegToRad(float(d) * 45.0);
+		rayEnd[0] = probe[0] + Cosine(rad) * rayLen;
+		rayEnd[1] = probe[1] + Sine(rad) * rayLen;
+		rayEnd[2] = probe[2];
+
+		Handle tr = TR_TraceRayFilterEx(probe, rayEnd, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
+		if (TR_DidHit(tr))
+		{
+			hitDist[d] = TR_GetFraction(tr) * rayLen;
+			blocked[d] = (hitDist[d] <= wallCheckDist);
+		}
+		else
+		{
+			hitDist[d] = rayLen;
+			blocked[d] = false;
+		}
+		delete tr;
+	}
+
+	// Find longest contiguous arc of blocked wall directions (with circular wrap-around!)
+	int maxWallArc = 0;
+	int bestArcStart = 0;
+	for (int start = 0; start < 8; start++)
+	{
+		if (!blocked[start]) continue;
+		int prev = (start + 7) % 8;
+		if (blocked[prev] && start != 0) continue;
+
+		int len = 0;
+		while (len < 8 && blocked[(start + len) % 8]) len++;
+		if (len > maxWallArc)
+		{
+			maxWallArc = len;
+			bestArcStart = start;
+		}
+	}
+
+	// Need at least 3 contiguous blocked rays (~135 deg wall/corner backing) and 1~2 open firing directions!
+	if (maxWallArc < 3 || maxWallArc >= 8) return false;
+
+	int openGaps = 0;
+	for (int d = 0; d < 8; d++)
+	{
+		if (!blocked[d] && blocked[(d + 7) % 8]) openGaps++;
+	}
+	if (openGaps < 1 || openGaps > 2) return false;
+
+	int closeWallHits = 0;
+	for (int k = 0; k < maxWallArc; k++)
+	{
+		if (hitDist[(bestArcStart + k) % 8] <= closeLim) closeWallHits++;
+	}
+	if (closeWallHits < 2) return false;
+
+	bool hasCeiling = Horde_IsPosUnderCeiling(leader, candPos);
+
+	float wallMidDeg = BotAI_NormalizeAngle((float(bestArcStart) + float(maxWallArc - 1) * 0.5) * 45.0);
+	outWallYaw = wallMidDeg;
+
+	// Average vector of all open directions so bots naturally face the 1~2 open entries/doorways!
+	float openSumX = 0.0, openSumY = 0.0;
+	for (int d = 0; d < 8; d++)
+	{
+		if (!blocked[d])
+		{
+			float rad = DegToRad(float(d) * 45.0);
+			openSumX += Cosine(rad);
+			openSumY += Sine(rad);
+		}
+	}
+
+	if (SquareRoot(openSumX * openSumX + openSumY * openSumY) > 0.1)
+	{
+		float openDir[3], openAng[3];
+		openDir[0] = openSumX;
+		openDir[1] = openSumY;
+		openDir[2] = 0.0;
+		GetVectorAngles(openDir, openAng);
+		outWatchYaw = openAng[1];
+	}
+	else
+	{
+		outWatchYaw = BotAI_NormalizeAngle(wallMidDeg + 180.0);
+	}
+
+	// Wall-hug snap right behind the human's spot (~32u off wall, capped <= 115u from human so bots NEVER stray far!)
+	float holdPos[3];
+	holdPos = candPos;
+
+	float wallRad = DegToRad(wallMidDeg);
+	float wallEnd[3];
+	wallEnd[0] = probe[0] + Cosine(wallRad) * wallCheckDist;
+	wallEnd[1] = probe[1] + Sine(wallRad) * wallCheckDist;
+	wallEnd[2] = probe[2];
+
+	Handle trWall = TR_TraceRayFilterEx(probe, wallEnd, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
+	if (TR_DidHit(trWall))
+	{
+		float wDist = TR_GetFraction(trWall) * wallCheckDist;
+		if (wDist > 36.0)
+		{
+			float slide = wDist - 32.0;
+			if (slide > 115.0) slide = 115.0;
+			holdPos[0] = candPos[0] + Cosine(wallRad) * slide;
+			holdPos[1] = candPos[1] + Sine(wallRad) * slide;
+		}
+	}
+	delete trWall;
+
+	// Verify solid walkable floor under snapped wall-hug position
+	float fStart[3], fEnd[3];
+	fStart = holdPos; fStart[2] += 36.0;
+	fEnd   = holdPos; fEnd[2]   -= 64.0;
+	Handle trFloor = TR_TraceRayFilterEx(fStart, fEnd, MASK_PLAYERSOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, leader);
+	bool hasFloor = TR_DidHit(trFloor);
+	if (hasFloor) TR_GetEndPosition(holdPos, trFloor);
+	delete trFloor;
+	if (!hasFloor) holdPos = candPos;
+
+	if (Horde_HasActiveFireNear(holdPos, 150.0)) return false;
+
+	Address holdArea = L4D_GetNearestNavArea(holdPos, 80.0, true, false, false, TEAM_SURVIVOR);
+	if (holdArea != Address_Null && Hazard_IsNavAreaDamaging(holdArea)) return false;
+
+	outIsIndoor = (hasCeiling && maxWallArc >= 4);
+	outHoldPos  = holdPos;
+	outScore    = (outIsIndoor ? 1050.0 : 750.0) + float(maxWallArc) * 100.0 + ((openGaps == 1) ? 250.0 : 100.0);
+	return true;
+}
+
+// Human-anchored evaluation: NEVER runs off to find another room! Defends RIGHT AT the human player's chosen spot!
+bool Horde_EvaluateHumanHold(int human, float outAnchor[3], float &outWatchYaw, bool &outIsIndoor)
+{
+	float humanPos[3], humanEye[3], humanVel[3];
+	GetClientAbsOrigin(human, humanPos);
+	GetClientEyePosition(human, humanEye);
+	GetEntPropVector(human, Prop_Data, "m_vecVelocity", humanVel);
+
+	// If human is actively sprinting/relocating (>145 u/s), keep normal formation following until human settles!
+	float speedXY = SquareRoot(humanVel[0] * humanVel[0] + humanVel[1] * humanVel[1]);
+	if (speedXY > 145.0) return false;
+
+	float holdPos[3], watchYaw, wallYaw, score;
+	bool isIndoor;
+	if (!Horde_EvaluateSpotGeometry(human, humanPos, g_fHordeSearchRange, holdPos, watchYaw, wallYaw, isIndoor, score))
+	{
+		return false; // Human is in open ground -> keep tactical !formation around human!
+	}
+
+	// Ensure wall anchor is on the SAME side of walls / inside the SAME room as the human!
+	float holdEye[3];
+	holdEye = holdPos; holdEye[2] += 42.0;
+	if (!BotAI_HasSightLOS(human, humanEye, holdEye, 0))
+	{
+		holdPos = humanPos;
+	}
+
+	outAnchor   = holdPos;
+	outWatchYaw = watchYaw;
+	outIsIndoor = isIndoor;
+	return true;
+}
+
+// All-bot team fallback ONLY (when zero alive human players exist): bot leader finds nearby room/wall within 280u
+bool Horde_FindBestCoverForAllBotTeam(int botLeader, float outAnchor[3], float &outWatchYaw, bool &outIsIndoor)
+{
+	float leaderPos[3];
+	GetClientAbsOrigin(botLeader, leaderPos);
+
+	Address startArea = L4D_GetNearestNavArea(leaderPos, 200.0, true, false, false, TEAM_SURVIVOR);
+	if (startArea == Address_Null) return false;
+
+	ArrayList queueArea  = new ArrayList();
+	ArrayList queueDepth = new ArrayList();
+	ArrayList visited    = new ArrayList();
+	ArrayList adjList    = new ArrayList();
+
+	queueArea.Push(startArea);
+	queueDepth.Push(0);
+	visited.Push(startArea);
+
+	bool found = false;
+	float bestScore = 720.0;
+	float bestPos[3], bestYaw = 0.0;
+	bool bestIndoor = false;
+
+	const int MAX_DEPTH   = 5;
+	const int MAX_VISITED = 28;
+	int head = 0;
+
+	while (head < queueArea.Length)
+	{
+		Address curArea = queueArea.Get(head);
+		int depth = queueDepth.Get(head);
+		head++;
+
+		if (!L4D_NavArea_IsBlocked(curArea, TEAM_SURVIVOR, false))
+		{
+			float areaPos[3];
+			L4D_GetNavAreaCenter(curArea, areaPos);
+
+			float distL = GetVectorDistance(leaderPos, areaPos);
+			if (FloatAbs(areaPos[2] - leaderPos[2]) <= 96.0 && distL <= 280.0)
+			{
+				float holdPos[3], watchYaw, wallYaw, score;
+				bool isIndoor;
+				if (Horde_EvaluateSpotGeometry(botLeader, areaPos, 130.0, holdPos, watchYaw, wallYaw, isIndoor, score))
+				{
+					score -= distL * 1.1;
+					if (score > bestScore)
+					{
+						bestScore  = score;
+						bestPos    = holdPos;
+						bestYaw    = watchYaw;
+						bestIndoor = isIndoor;
+						found      = true;
+					}
+				}
+			}
+		}
+
+		if (depth >= MAX_DEPTH || visited.Length >= MAX_VISITED) continue;
+
+		for (int dir = 0; dir < 4; dir++)
+		{
+			adjList.Clear();
+			L4D_NavArea_GetAdjacentAreas(curArea, dir, adjList);
+
+			int cnt = adjList.Length;
+			for (int k = 0; k < cnt; k++)
+			{
+				Address nextArea = adjList.Get(k);
+				if (nextArea == Address_Null || visited.FindValue(nextArea) != -1) continue;
+				if (L4D_NavArea_IsBlocked(nextArea, TEAM_SURVIVOR, false)) continue;
+
+				visited.Push(nextArea);
+				queueArea.Push(nextArea);
+				queueDepth.Push(depth + 1);
+
+				if (visited.Length >= MAX_VISITED) break;
+			}
+			if (visited.Length >= MAX_VISITED) break;
+		}
+	}
+
+	delete queueArea;
+	delete queueDepth;
+	delete visited;
+	delete adjList;
+
+	if (found)
+	{
+		outAnchor   = bestPos;
+		outWatchYaw = bestYaw;
+		outIsIndoor = bestIndoor;
+		return true;
+	}
+	return false;
+}
+
+// Places bots cleanly on the left/right flanks of the human along the SAME wall/corner (never crowding on top of human!)
+void Horde_ComputeBotWallSlot(int leader, const float anchor[3], float watchYaw, int slotIdx, bool isHumanLeader, float outPos[3])
+{
+	float leaderPos[3], leaderEye[3];
+	GetClientAbsOrigin(leader, leaderPos);
+	GetClientEyePosition(leader, leaderEye);
+
+	// Skip offset 0 when following a human so bots flank left/right along the wall instead of clipping into the player!
+	static const float humanOffsets[6] = { 48.0, -48.0, 92.0, -92.0, 132.0, -132.0 };
+	static const float botOffsets[7]   = { 0.0, 44.0, -44.0, 88.0, -88.0, 128.0, -128.0 };
+
+	float off = isHumanLeader
+		? ((slotIdx < 6) ? humanOffsets[slotIdx] : 48.0)
+		: ((slotIdx < 7) ? botOffsets[slotIdx] : 0.0);
+
+	outPos = anchor;
+	if (FloatAbs(off) < 1.0) return;
+
+	float tangRad = DegToRad(BotAI_NormalizeAngle(watchYaw + 90.0));
+	float fwdRad  = DegToRad(watchYaw);
+	float desired[3];
+	desired[0] = anchor[0] + Cosine(tangRad) * off;
+	desired[1] = anchor[1] + Sine(tangRad) * off;
+	desired[2] = anchor[2];
+
+	float s[3], e[3];
+	s = anchor;  s[2] += 36.0;
+	e = desired; e[2] += 36.0;
+
+	Handle tr = TR_TraceRayFilterEx(s, e, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
+	if (TR_DidHit(tr))
+	{
+		float frac = TR_GetFraction(tr);
+		if (frac > 0.40)
+		{
+			float pull = frac * 0.72;
+			desired[0] = anchor[0] + (desired[0] - anchor[0]) * pull;
+			desired[1] = anchor[1] + (desired[1] - anchor[1]) * pull;
+		}
+		else
+		{
+			// Tight corner wall on this side: step slightly forward along the side wall (never into another room!)
+			float sideStep[3];
+			sideStep[0] = anchor[0] + Cosine(fwdRad) * (FloatAbs(off) * 0.72);
+			sideStep[1] = anchor[1] + Sine(fwdRad) * (FloatAbs(off) * 0.72);
+			sideStep[2] = anchor[2];
+
+			float se[3];
+			se = sideStep; se[2] += 36.0;
+			Handle trFwd = TR_TraceRayFilterEx(s, se, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
+			if (!TR_DidHit(trFwd)) desired = sideStep;
+			else desired = anchor;
+			delete trFwd;
+		}
+	}
+	delete tr;
+
+	// Verify bot slot stays on the SAME platform height & inside the SAME room / unobstructed sight of human leader!
+	if (isHumanLeader)
+	{
+		BotAI_NudgeSlotOutOfHumanFireLine(leader, desired, 48.0, 260.0);
+
+		float fS[3], fE[3];
+		fS = desired; fS[2] += 36.0;
+		fE = desired; fE[2] -= 72.0;
+		Handle trFl = TR_TraceRayFilterEx(fS, fE, MASK_PLAYERSOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, leader);
+		bool sameFloor = false;
+		if (TR_DidHit(trFl))
+		{
+			float flPt[3];
+			TR_GetEndPosition(flPt, trFl);
+			if (FloatAbs(flPt[2] - leaderPos[2]) <= 48.0)
+			{
+				desired[2] = flPt[2];
+				sameFloor = true;
+			}
+		}
+		delete trFl;
+
+		float dEye[3];
+		dEye = desired; dEye[2] += 36.0;
+		if (!sameFloor || !BotAI_HasSightLOS(leader, leaderEye, dEye, 0) || GetVectorDistance(leaderPos, desired) > 175.0)
+		{
+			desired = anchor;
+		}
+	}
+
+	outPos = desired;
+}
+
+void Horde_UpdateDefenseHolds(float now)
+{
+	if (!g_bHordeDefEnable || !g_bHordeActive || !L4D_HasAnySurvivorLeftSafeArea())
+	{
+		Horde_ClearAllHolds(true);
+		return;
+	}
+
+	// Step 1: Evaluate the exact spot where each alive human leader is standing (fast 0.55s tracking!)
+	bool anyHuman = false;
+	float leaderPos[3];
+
+	for (int h = 1; h <= MaxClients; h++)
+	{
+		if (!BotAI_IsAliveHuman(h))
+		{
+			g_bHordeLeaderHasHold[h] = false;
+			continue;
+		}
+		anyHuman = true;
+
+		GetClientAbsOrigin(h, leaderPos);
+		if (BotAI_IsInEndSafeOrEscape(h) || Horde_HasTankNear(leaderPos, 550.0))
+		{
+			g_bHordeLeaderHasHold[h] = false;
+			continue;
+		}
+
+		bool needReeval = (now >= g_fHordeLeaderNextEval[h]
+			|| GetVectorDistance(leaderPos, g_fHordeLeaderEvalPos[h]) > 65.0
+			|| (g_bHordeLeaderHasHold[h] && Horde_HasActiveFireNear(g_fHordeLeaderAnchor[h], 150.0)));
+
+		if (needReeval)
+		{
+			g_fHordeLeaderNextEval[h] = now + 0.55;
+			g_fHordeLeaderEvalPos[h]  = leaderPos;
+
+			float anchor[3], watchYaw;
+			bool isIndoor;
+			if (Horde_EvaluateHumanHold(h, anchor, watchYaw, isIndoor))
+			{
+				g_bHordeLeaderHasHold[h]  = true;
+				g_bHordeLeaderIsIndoor[h] = isIndoor;
+				g_fHordeLeaderAnchor[h]   = anchor;
+				g_fHordeLeaderWatchYaw[h] = watchYaw;
+			}
+			else
+			{
+				// Human is in open ground or actively moving -> keep your tactical !formation around human!
+				g_bHordeLeaderHasHold[h] = false;
+			}
+		}
+	}
+
+	// All-bot team fallback ONLY when zero alive human players exist
+	int botLeader = 0;
+	if (!anyHuman)
+	{
+		for (int b = 1; b <= MaxClients; b++)
+		{
+			if (BotAI_IsAliveBot(b) && !L4D_IsPlayerIncapacitated(b))
+			{
+				botLeader = b;
+				break;
+			}
+		}
+		if (botLeader > 0)
+		{
+			GetClientAbsOrigin(botLeader, leaderPos);
+			if (!L4D_IsInLastCheckpoint(botLeader) && !Horde_HasTankNear(leaderPos, 550.0))
+			{
+				if (now >= g_fHordeLeaderNextEval[botLeader] || !g_bHordeLeaderHasHold[botLeader])
+				{
+					g_fHordeLeaderNextEval[botLeader] = now + 1.6;
+					float anchor[3], watchYaw;
+					bool isIndoor;
+					if (Horde_FindBestCoverForAllBotTeam(botLeader, anchor, watchYaw, isIndoor))
+					{
+						g_bHordeLeaderHasHold[botLeader]  = true;
+						g_bHordeLeaderIsIndoor[botLeader] = isIndoor;
+						g_fHordeLeaderAnchor[botLeader]   = anchor;
+						g_fHordeLeaderWatchYaw[botLeader] = watchYaw;
+					}
+					else g_bHordeLeaderHasHold[botLeader] = false;
+				}
+			}
+			else g_bHordeLeaderHasHold[botLeader] = false;
+		}
+	}
+
+	// Step 2: Assign wall-hugging defense slots right beside the human (or release cleanly to !formation!)
+	int slotCounter[MAXPLAYERS + 1];
+	float botPos[3];
+
+	for (int bot = 1; bot <= MaxClients; bot++)
+	{
+		if (!BotAI_IsAliveBot(bot))
+		{
+			g_bHordeHoldBot[bot]   = false;
+			g_bHordeBotStrafe[bot] = false;
+			g_bHordeBotMoving[bot] = false;
+			continue;
+		}
+
+		// Yield to higher-priority emergencies (hazard escape, pin rescue, button hold, grenade throw, door close, ladder queue/clear, end-zone entry, incap/pinned)
+		if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot)
+			|| g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot]
+			|| g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]
+			|| GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0)
+		{
+			if ((g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]) && g_bHordeBotMoving[bot])
+			{
+				L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+			}
+			g_bHordeHoldBot[bot]   = false;
+			g_bHordeBotStrafe[bot] = false;
+			g_bHordeBotMoving[bot] = false;
+			continue;
+		}
+
+		int leader = anyHuman ? g_iFormationLeader[bot] : botLeader;
+		if (leader <= 0 || !g_bHordeLeaderHasHold[leader])
+		{
+			// Open area or human moving -> cleanly release back to tactical !formation!
+			if (g_bHordeBotMoving[bot]) L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+			g_bHordeHoldBot[bot]   = false;
+			g_bHordeBotStrafe[bot] = false;
+			g_bHordeBotMoving[bot] = false;
+			continue;
+		}
+
+		int sIdx = slotCounter[leader]++;
+		float slotPos[3];
+		Horde_ComputeBotWallSlot(leader, g_fHordeLeaderAnchor[leader], g_fHordeLeaderWatchYaw[leader], sIdx, anyHuman, slotPos);
+
+		g_bHordeHoldBot[bot]     = true;
+		g_fHordeBotSlotPos[bot]  = slotPos;
+		g_fHordeBotWatchYaw[bot] = g_fHordeLeaderWatchYaw[leader];
+
+		GetClientAbsOrigin(bot, botPos);
+		float distXY = BotAI_GetDistXY(botPos, slotPos);
+		float dz     = FloatAbs(slotPos[2] - botPos[2]);
+
+		if (distXY <= 42.0 && dz <= 48.0)
+		{
+			// Already settled with back against wall/corner!
+			g_bHordeBotStrafe[bot] = false;
+			if (g_bHordeBotMoving[bot])
+			{
+				g_bHordeBotMoving[bot] = false;
+				L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+			}
+			continue;
+		}
+
+		bool directPath = (distXY <= 260.0 && dz <= 48.0 && BotAI_HasWalkableDirectPath(bot, botPos, slotPos));
+
+		if (directPath)
+		{
+			// Combat-safe smooth backpedal/strafe into the wall/corner (keeps shooting & shoving uninterrupted!)
+			if (g_bHordeBotMoving[bot])
+			{
+				g_bHordeBotMoving[bot] = false;
+				L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+			}
+			g_bHordeBotStrafe[bot] = true;
+		}
+		else
+		{
+			// Around a doorway/corner or climbing stairs onto the human's platform:
+			// When on a different floor (dz >= 64), push aggressively up the stairs while shooting unless zombie literally slapping face (<72u)!
+			g_bHordeBotStrafe[bot] = false;
+			float pbSqr = (dz >= 64.0) ? 5184.0 : 11025.0; // 72^2 on stairs vs 105^2 on same floor
+			bool pointBlank = BotAI_HasLivingCommonWithin(botPos, pbSqr);
+			if (pointBlank)
+			{
+				if (g_bHordeBotMoving[bot])
+				{
+					g_bHordeBotMoving[bot] = false;
+					L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+				}
+			}
+			else if (!g_bHordeBotMoving[bot] || (now - g_fHordeBotLastMove[bot]) >= 0.95)
+			{
+				g_bHordeBotMoving[bot]   = true;
+				g_fHordeBotLastMove[bot] = now;
+				L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, slotPos);
+			}
+		}
+	}
+}
+
+Action Horde_Timer_Tick(Handle timer)
+{
+	if (!g_bHordeDefEnable && !g_bHordeGrenadeEnable) return Plugin_Continue;
+	if (!L4D_HasAnySurvivorLeftSafeArea())
+	{
+		if (g_bHordeActive) Horde_ResetAll(false);
+		return Plugin_Continue;
+	}
+
+	float now = GetGameTime();
+
+	// Collect living commons (pos, vel, mobRush flag) in a single fast pass
+	float ciPos[HORDE_MAX_CI][3];
+	float ciVel[HORDE_MAX_CI][3];
+	bool  ciRush[HORDE_MAX_CI];
+	int ciCount = 0;
+	int rushCount = 0;
+
+	int ci = -1;
+	while ((ci = FindEntityByClassname(ci, "infected")) != -1 && ciCount < HORDE_MAX_CI)
+	{
+		if (!IsValidEntity(ci)) continue;
+		if (GetEntProp(ci, Prop_Data, "m_lifeState") != 0 || GetEntProp(ci, Prop_Data, "m_iHealth") <= 0) continue;
+
+		GetEntPropVector(ci, Prop_Send, "m_vecOrigin", ciPos[ciCount]);
+		if (HasEntProp(ci, Prop_Data, "m_vecAbsVelocity"))
+			GetEntPropVector(ci, Prop_Data, "m_vecAbsVelocity", ciVel[ciCount]);
+		else
+		{
+			ciVel[ciCount][0] = 0.0;
+			ciVel[ciCount][1] = 0.0;
+			ciVel[ciCount][2] = 0.0;
+		}
+
+		bool isRush = false;
+		if (HasEntProp(ci, Prop_Send, "m_mobRush"))
+			isRush = (GetEntProp(ci, Prop_Send, "m_mobRush") != 0);
+		else if (HasEntProp(ci, Prop_Data, "m_mobRush"))
+			isRush = (GetEntProp(ci, Prop_Data, "m_mobRush") != 0);
+
+		if (!isRush)
+		{
+			float spdXY = SquareRoot(ciVel[ciCount][0] * ciVel[ciCount][0] + ciVel[ciCount][1] * ciVel[ciCount][1]);
+			if (spdXY >= 135.0) isRush = true;
+		}
+
+		ciRush[ciCount] = isRush;
+		if (isRush) rushCount++;
+		ciCount++;
+	}
+
+	int pendingMob = L4D2Direct_GetPendingMobCount();
+
+	// Check if any survivor is Boomer-biled OR trapped/surrounded by a swarm of commons!
+	bool anyBiled = false;
+	int trappedClient = 0;
+	int worstSwarm = 0;
+	float sPos[3];
+
+	for (int s = 1; s <= MaxClients; s++)
+	{
+		if (!IsClientInGame(s) || GetClientTeam(s) != TEAM_SURVIVOR || !IsPlayerAlive(s)) continue;
+		if (g_bPlayerBiled[s]) anyBiled = true;
+
+		GetClientAbsOrigin(s, sPos);
+		bool vulnerable = (g_bPlayerBiled[s] || L4D_IsPlayerIncapacitated(s) || L4D_IsPlayerPinned(s)
+			|| BotAI_IsTeammateChannelingVIP(s) || BotAI_IsTeammateReloading(s));
+
+		int nearCnt = 0;
+		float radSqr = vulnerable ? 32400.0 : 36100.0; // 180^2 or 190^2
+		for (int c = 0; c < ciCount; c++)
+		{
+			if (GetVectorDistance(sPos, ciPos[c], true) <= radSqr) nearCnt++;
+		}
+
+		int thresh = vulnerable ? 5 : 7;
+		if (nearCnt >= thresh && nearCnt > worstSwarm)
+		{
+			worstSwarm = nearCnt;
+			trappedClient = s;
+		}
+	}
+
+	// Update global horde active state
+	if (pendingMob >= 6 || rushCount >= 8 || anyBiled)
+	{
+		if (!g_bHordeActive)
+		{
+			g_bHordeActive    = true;
+			g_fHordeStartTime = now;
+		}
+		if ((now + 7.5) > g_fHordeActiveUntil) g_fHordeActiveUntil = now + 7.5;
+	}
+	else if (g_bHordeActive && now >= g_fHordeActiveUntil && pendingMob == 0 && rushCount < 5 && !anyBiled && trappedClient <= 0)
+	{
+		g_bHordeActive = false;
+		Horde_ClearAllHolds(true);
+	}
+
+	// 0. Priority Anti-Tank Molotov (ignites visible un-burned Tank immediately, even outside a horde!)
+	Horde_TryTankMolotov(now);
+
+	// 1. Smart Predictive Grenade Throwing (ONLY during horde or when teammate is trapped; Molotovs reserved if Tank not yet dead!)
+	Horde_TryPredictiveGrenade(now, ciPos, ciVel, ciRush, ciCount, rushCount, pendingMob, anyBiled, trappedClient);
+
+	// 2. Smart Room / Wall-Corner Defense (or Open-Ground Formation fallback!)
+	Horde_UpdateDefenseHolds(now);
+
+	return Plugin_Continue;
+}
+
+// Priority 1.5 in OnPlayerRunCmd: Executes clean 2-stage ballistic grenade throw (pin-pull -> release -> swap primary)
+bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
+{
+	if (!g_bHordeThrowing[client]) return false;
+
+	if (!BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client) || L4D_IsPlayerPinned(client) || L4D_IsPlayerHangingFromLedge(client))
+	{
+		g_bHordeThrowing[client] = false;
+		return false;
+	}
+
+	float now = GetGameTime();
+	float elapsed = now - g_fHordeThrowStart[client];
+
+	int slot2 = GetPlayerWeaponSlot(client, 2);
+	bool redraw = (slot2 > MaxClients && IsValidEntity(slot2) && HasEntProp(slot2, Prop_Send, "m_bRedraw") && GetEntProp(slot2, Prop_Send, "m_bRedraw") != 0);
+	if (slot2 <= MaxClients || !IsValidEntity(slot2) || redraw || elapsed >= 1.65)
+	{
+		// Grenade already thrown (or timed out) -> swap cleanly back to primary gun!
+		g_bHordeThrowing[client]      = false;
+		g_bHordeThrowReleased[client] = false;
+		int primary = GetPlayerWeaponSlot(client, 0);
+		if (primary > MaxClients && IsValidEntity(primary))
+		{
+			char pCls[40];
+			GetEntityClassname(primary, pCls, sizeof(pCls));
+			FakeClientCommand(client, "use %s", pCls);
+		}
+		return false;
+	}
+
+	// Keep aiming steadily along exact ballistic pitch/yaw (zero roll!)
+	angles[0] = g_fHordeThrowAng[client][0];
+	angles[1] = g_fHordeThrowAng[client][1];
+	angles[2] = 0.0;
+	TeleportEntity(client, NULL_VECTOR, g_fHordeThrowAng[client], NULL_VECTOR);
+
+	int activeWpn = GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
+	if (activeWpn != slot2)
+	{
+		if (now >= g_fHordeThrowLastUse[client])
+		{
+			g_fHordeThrowLastUse[client] = now + 0.15;
+			if (g_iHordeThrowType[client] == GREN_MOLO)      FakeClientCommand(client, "use weapon_molotov");
+			else if (g_iHordeThrowType[client] == GREN_PIPE) FakeClientCommand(client, "use weapon_pipe_bomb");
+			else if (g_iHordeThrowType[client] == GREN_BILE) FakeClientCommand(client, "use weapon_vomitjar");
+		}
+		buttons &= ~(IN_ATTACK | IN_ATTACK2);
+		return true;
+	}
+
+	// Stage 1: Hold IN_ATTACK through deploy animation until pin is actually pulled (m_bPinPulled != 0)
+	// Stage 2: Release IN_ATTACK -> L4D2 immediately throws grenade along our exact ballistic arc!
+	bool pinPulled = (HasEntProp(slot2, Prop_Send, "m_bPinPulled") && GetEntProp(slot2, Prop_Send, "m_bPinPulled") != 0);
+	if (!g_bHordeThrowReleased[client])
+	{
+		if (pinPulled || elapsed >= 0.85)
+		{
+			g_bHordeThrowReleased[client] = true;
+			buttons &= ~(IN_ATTACK | IN_ATTACK2);
+		}
+		else
+		{
+			buttons |= IN_ATTACK;
+			buttons &= ~IN_ATTACK2;
+		}
+	}
+	else
+	{
+		buttons &= ~(IN_ATTACK | IN_ATTACK2);
+	}
+
+	return true;
+}
+
+// Priority 2.5 in OnPlayerRunCmd: Smooth combat-safe strafe/backpedal into room/wall-corner + choke overwatch
+bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float angles[3])
+{
+	if (!g_bHordeDefEnable || !g_bHordeHoldBot[client]) return false;
+	if (g_bCombatFlankingRiot[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client]) return false;
+	if (!BotAI_IsAliveBot(client) || GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
+
+	bool changed = false;
+
+	if (g_bHordeBotStrafe[client] && (buttons & IN_ATTACK2) == 0)
+	{
+		float botPos[3];
+		GetClientAbsOrigin(client, botPos);
+
+		float dx = g_fHordeBotSlotPos[client][0] - botPos[0];
+		float dy = g_fHordeBotSlotPos[client][1] - botPos[1];
+		float distXY = SquareRoot(dx * dx + dy * dy);
+
+		if (distXY > 36.0)
+		{
+			dx /= distXY;
+			dy /= distXY;
+
+			float yawOnly[3], fwd[3], right[3];
+			yawOnly[0] = 0.0;
+			yawOnly[1] = angles[1];
+			yawOnly[2] = 0.0;
+			GetAngleVectors(yawOnly, fwd, right, NULL_VECTOR);
+
+			float speed = (distXY > 120.0) ? 245.0 : 185.0;
+			vel[0] = (dx * fwd[0] + dy * fwd[1]) * speed;
+			vel[1] = (dx * right[0] + dy * right[1]) * speed;
+			buttons &= ~IN_DUCK;
+			changed = true;
+		}
+		else
+		{
+			g_bHordeBotStrafe[client] = false;
+		}
+	}
+
+	// When settled at the wall/corner with no immediate combat target, smoothly watch the 1~2 open doorway/choke entries!
+	if (!g_bHordeBotStrafe[client] && g_iCombatTargetKind[client] == TGT_NONE
+		&& (buttons & (IN_ATTACK | IN_ATTACK2 | IN_USE | IN_RELOAD)) == 0)
+	{
+		float curAng[3];
+		GetClientEyeAngles(client, curAng);
+
+		float sweep = Sine(GetGameTime() * 1.1 + float(client) * 1.9) * 26.0;
+		float targetYaw = BotAI_NormalizeAngle(g_fHordeBotWatchYaw[client] + sweep);
+		float diffYaw = BotAI_NormalizeAngle(targetYaw - curAng[1]);
+
+		float maxStep = 160.0 * GetTickInterval();
+		if (maxStep < 1.0) maxStep = 1.0;
+		if (maxStep > 5.0) maxStep = 5.0;
+		if (diffYaw > maxStep) diffYaw = maxStep;
+		else if (diffYaw < -maxStep) diffYaw = -maxStep;
+
+		float newAng[3];
+		newAng[0] = curAng[0] * 0.85;
+		newAng[1] = BotAI_NormalizeAngle(curAng[1] + diffYaw);
+		newAng[2] = 0.0;
+
+		angles[0] = newAng[0];
+		angles[1] = newAng[1];
+		angles[2] = 0.0;
+		TeleportEntity(client, NULL_VECTOR, newAng, NULL_VECTOR);
+		changed = true;
+	}
+
+	return changed;
+}
