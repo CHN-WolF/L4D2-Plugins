@@ -31,7 +31,7 @@ public Plugin myinfo =
 {
 	name        = "[L4D2] Survivor Bot AI Suite (All-in-One)",
 	author      = "Antigravity",
-	description = "Unified 9-in-1 Survivor Bot AI suite: human-like real-vision combat, riot flank, staggered reload & 7-tier cover, tactical horde room/corner defense & predictive grenades, saferoom radio fix, unlimited reserve ammo, keep primary, fair per-human splitting, 3 persistent formations, SI voice callouts, pin rescue, walk-to-pickup items, auto-trigger, saferoom auto-close, spit/fire avoidance, and safe revive.",
+	description = "Unified 10-in-1 Survivor Bot AI suite: human-like real-vision combat, riot flank, staggered reload & 7-tier cover, tactical horde room/corner defense & predictive grenades, Witch stealth/crowning, saferoom radio fix, unlimited reserve ammo, keep primary, fair per-human splitting, 3 persistent formations, SI voice callouts, pin rescue, walk-to-pickup items, auto-trigger, saferoom auto-close, spit/fire avoidance, and safe revive.",
 	version     = SUITE_VERSION,
 	url         = ""
 };
@@ -54,21 +54,25 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 public void OnAllPluginsLoaded()
 {
 	g_bItemHintAvailable = LibraryExists("l4d2_item_hint");
+	SafeRevive_OnLibrariesChanged();
 }
 
 public void OnLibraryAdded(const char[] name)
 {
 	if (StrEqual(name, "l4d2_item_hint")) g_bItemHintAvailable = true;
+	if (StrEqual(name, "actionslib")) SafeRevive_OnLibrariesChanged();
 }
 
 public void OnLibraryRemoved(const char[] name)
 {
 	if (StrEqual(name, "l4d2_item_hint")) g_bItemHintAvailable = false;
+	if (StrEqual(name, "actionslib")) SafeRevive_OnLibrariesChanged();
 }
 
 public void OnPluginStart()
 {
-	CreateConVar("l4d2_bot_ai_suite_version", SUITE_VERSION, "L4D2 Survivor Bot AI Suite version", FCVAR_NOTIFY | FCVAR_DONTRECORD);
+	ConVar hVer = CreateConVar("l4d2_bot_ai_suite_version", SUITE_VERSION, "L4D2 Survivor Bot AI Suite version", FCVAR_NOTIFY | FCVAR_DONTRECORD);
+	if (hVer != null) hVer.SetString(SUITE_VERSION);
 
 	g_hSuiteRadioFix = CreateConVar("l4d2_bot_ai_saferoom_radio_fix", "1", "[无线电修复] 0=关闭, 1=修复安全室/安全区内因闲聊Talk锁导致玩家按Z/X无线电发不出去的问题", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hSuiteRadioFix.AddChangeHook(Suite_OnRadioCvarChanged);
@@ -106,6 +110,8 @@ public void OnPluginStart()
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
+		BotAI_ClearSharedClientState(i);
+		g_fSuiteRadioCD[i] = 0.0;
 		if (IsClientInGame(i))
 		{
 			Suite_HookClient(i);
@@ -126,6 +132,7 @@ public void OnPluginStart()
 public void OnPluginEnd()
 {
 	Hazard_ResetAll(true);
+	Hazard_Shutdown();
 	Saferoom_ResetState(true);
 	Scavenge_ResetAll(true);
 	Trigger_ResetAll(true);
@@ -205,11 +212,17 @@ void Suite_Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
 	Suite_ClearAllBile();
+	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
+	SafeRevive_ResetAll();
 	Scavenge_ResetAll(false);
+	Trigger_OnRoundStart();
 	Witch_ResetAll(false);
+	Formation_ResetAll(false);
 	Formation_CacheLadders();
+	Combat_ResetAll();
 	Horde_ResetAll(false);
+	if (g_bFormEnable) Formation_Rebalance();
 }
 
 void Suite_Event_TankSpawn(Event event, const char[] name, bool dontBroadcast)
@@ -235,11 +248,8 @@ void Suite_ClearAllBile()
 {
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		g_bPlayerBiled[i] = false;
-		g_fBotReloadClaimUntil[i] = 0.0;
+		BotAI_ClearSharedClientState(i);
 		g_fSuiteRadioCD[i] = 0.0;
-		g_fHumanLastFire[i] = 0.0;
-		g_fHumanLastSneak[i] = 0.0;
 	}
 }
 
@@ -373,6 +383,11 @@ void Suite_HookClient(int client)
 
 public void OnClientPutInServer(int client)
 {
+	if (client > 0 && client <= MaxClients)
+	{
+		BotAI_ClearSharedClientState(client);
+		g_fSuiteRadioCD[client] = 0.0;
+	}
 	Hazard_ClearClient(client, false);
 	Saferoom_ClearBot(client, false);
 	SafeRevive_ClearClient(client);
@@ -381,6 +396,7 @@ public void OnClientPutInServer(int client)
 	Trigger_ClearBot(client, false);
 	Trigger_ClearBL(client);
 	Witch_ClearClient(client);
+	Formation_ClearClient(client);
 	Combat_ClearBot(client);
 	Horde_ClearBot(client, false);
 
@@ -391,17 +407,8 @@ public void OnClientDisconnect(int client)
 {
 	if (client > 0 && client <= MaxClients)
 	{
-		g_bPlayerBiled[client] = false;
-		g_fBotReloadClaimUntil[client] = 0.0;
+		BotAI_ClearSharedClientState(client);
 		g_fSuiteRadioCD[client] = 0.0;
-		g_fHumanLastFire[client] = 0.0;
-		g_fHumanLastSneak[client] = 0.0;
-		g_bLadderWaiting[client] = false;
-		g_bLadderClearing[client] = false;
-		g_bEndZoneEntering[client] = false;
-		g_bReviveGoing[client] = false;
-		g_bWitchStealth[client] = false;
-		g_bWitchCrowning[client] = false;
 	}
 	Hazard_ClearClient(client, false);
 	Saferoom_ClearBot(client, false);
@@ -421,6 +428,7 @@ void Suite_OnTakeDamagePost(int victim, int attacker, int inflictor, float damag
 	if (damage <= 0.0 || victim <= 0 || victim > MaxClients) return;
 
 	Hazard_OnTakeDamagePost(victim, inflictor, damage);
+	Saferoom_OnTakeDamagePost(victim, damage);
 	Scavenge_OnTakeDamagePost(victim, damage);
 	Trigger_OnTakeDamagePost(victim, damage);
 	Formation_OnTakeDamagePost(victim, damage);

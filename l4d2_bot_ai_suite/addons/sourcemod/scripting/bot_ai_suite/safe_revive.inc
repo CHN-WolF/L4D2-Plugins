@@ -12,6 +12,8 @@ ConVar g_hRevCICount;
 
 bool  g_bRevEnable = true;
 bool  g_bHasActionsExt = false;
+bool  g_bHasActionHandleNative = false;
+int   g_iRevFriendOffset = 0x34;
 float g_fRevTankSqr   = 422500.0;
 float g_fRevWitchSqr  = 202500.0;
 float g_fRevHazardSqr = 32400.0;
@@ -39,11 +41,25 @@ void SafeRevive_Init()
 	g_hRevCIRange.AddChangeHook(SafeRevive_OnCvarChanged);
 	g_hRevCICount.AddChangeHook(SafeRevive_OnCvarChanged);
 
-	g_bHasActionsExt = LibraryExists("actionslib");
+	GameData gd = new GameData(SUITE_GAMEDATA);
+	if (gd != null)
+	{
+		int off = gd.GetOffset("SurvivorReviveFriend::m_friend");
+		if (off != -1) g_iRevFriendOffset = off;
+		delete gd;
+	}
+
+	SafeRevive_OnLibrariesChanged();
 	if (!g_bHasActionsExt)
 	{
-		LogMessage("[BotAISuite] Actions extension (actionslib) not found; Safe Revive submodule skipped safely.");
+		LogMessage("[BotAISuite] Actions extension (actionslib) not loaded yet; Safe Revive hooks will activate automatically if loaded.");
 	}
+}
+
+void SafeRevive_OnLibrariesChanged()
+{
+	g_bHasActionsExt = LibraryExists("actionslib");
+	g_bHasActionHandleNative = (g_bHasActionsExt && GetFeatureStatus(FeatureType_Native, "BehaviorAction.GetHandleEntity") == FeatureStatus_Available);
 }
 
 void SafeRevive_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -121,7 +137,9 @@ Action SafeRevive_OnActionUpdatePost(BehaviorAction action, int actor, float int
 
 int SafeRevive_GetActionTarget(BehaviorAction action)
 {
-	int target = action.Get(0x34) & 0xFFF;
+	int target = g_bHasActionHandleNative
+		? action.GetHandleEntity(g_iRevFriendOffset)
+		: (action.Get(g_iRevFriendOffset) & 0xFFF);
 	if (target > 0 && target <= MaxClients && IsClientInGame(target) && GetClientTeam(target) == TEAM_SURVIVOR && IsPlayerAlive(target))
 	{
 		return target;
@@ -156,7 +174,9 @@ bool SafeRevive_IsHazardNear(const float pos[3], float rangeSqr)
 
 bool SafeRevive_ShouldBlock(int actor, int target)
 {
+	if (!g_bRevEnable) return false;
 	if (target > 0 && L4D_IsPlayerPinned(target)) return false;
+	if (actor > 0 && actor <= MaxClients && g_bHazardEscaping[actor]) return true;
 
 	float actorPos[3], actorEye[3], targetPos[3];
 	GetClientAbsOrigin(actor, actorPos);
@@ -234,7 +254,8 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 
 	if (g_fRevHazardSqr > 0.0)
 	{
-		if (SafeRevive_IsHazardNear(hasTarget ? targetPos : actorPos, g_fRevHazardSqr)) return true;
+		if (SafeRevive_IsHazardNear(actorPos, g_fRevHazardSqr)) return true;
+		if (hasTarget && SafeRevive_IsHazardNear(targetPos, g_fRevHazardSqr)) return true;
 	}
 
 	if (g_iRevCICount > 0)

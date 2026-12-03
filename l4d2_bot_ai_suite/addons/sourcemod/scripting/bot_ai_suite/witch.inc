@@ -1,5 +1,5 @@
 // ====================================================================================================
-// Module 8: Witch Stealth Bypass & Pro Shotgun Crowning (Cr0wn)
+// Module 6: Witch Stealth Bypass & Pro Shotgun Crowning (Cr0wn)
 //   - Quietly turns off flashlight, holds walk/crouch, steers wide around calm Witches, and holds gunfire
 //     whenever a bullet line or grenade blast would disturb an un-startled Witch.
 //   - Smart shotgun crowning: when a bot carries a loaded shotgun and the human is NOT sneaking past
@@ -18,6 +18,10 @@ float g_fWitchCrownRange    = 420.0;
 
 Handle g_hWitchTimer = null;
 
+// Cached calm Witches (refreshed every 0.20s -> zero per-tick FindEntityByClassname in OnPlayerRunCmd!)
+int   g_iCalmWitchCount = 0;
+float g_fCalmWitchPos[8][3];
+
 // Per-bot stealth tracking
 float g_fWitchStealthPos[MAXPLAYERS + 1][3];
 float g_fWitchStealthDist[MAXPLAYERS + 1];
@@ -28,13 +32,15 @@ int   g_iWitchCrownRef        = INVALID_ENT_REFERENCE;
 int   g_iWitchCrownWpnTier    = 0;
 float g_fWitchCrownStart      = 0.0;
 float g_fWitchCrownLastMove   = 0.0;
+float g_fWitchCrownLastSwap   = 0.0;
 float g_fWitchCrownFireStart  = 0.0;
 bool  g_bWitchCrownDirect     = false;
 bool  g_bWitchCrownUsingMove  = false;
 
-// Manual !crown target & short unreachable-Witch blacklist
+// Manual !crown target, command cooldown & short unreachable-Witch blacklist
 int   g_iWitchManualRef    = INVALID_ENT_REFERENCE;
 float g_fWitchManualUntil  = 0.0;
+float g_fWitchCmdCD[MAXPLAYERS + 1];
 int   g_iWitchBLRef[8];
 float g_fWitchBLUntil[8];
 int   g_iWitchBLNext = 0;
@@ -55,6 +61,14 @@ void Witch_Init()
 void Witch_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Witch_RefreshCvars();
+	if (!g_bWitchStealthEnable && g_iWitchCrownMode <= 0)
+	{
+		Witch_ResetAll(true);
+	}
+	else if (g_iWitchCrownMode <= 0)
+	{
+		Witch_ClearCrown(true);
+	}
 }
 
 void Witch_RefreshCvars()
@@ -85,6 +99,7 @@ void Witch_ClearCrown(bool issueReset)
 	g_iWitchCrownWpnTier   = 0;
 	g_fWitchCrownStart     = 0.0;
 	g_fWitchCrownLastMove  = 0.0;
+	g_fWitchCrownLastSwap  = 0.0;
 	g_fWitchCrownFireStart = 0.0;
 	g_bWitchCrownDirect    = false;
 	g_bWitchCrownUsingMove = false;
@@ -102,6 +117,7 @@ void Witch_ClearCrown(bool issueReset)
 void Witch_ResetAll(bool issueReset)
 {
 	Witch_ClearCrown(issueReset);
+	g_iCalmWitchCount   = 0;
 	g_iWitchManualRef   = INVALID_ENT_REFERENCE;
 	g_fWitchManualUntil = 0.0;
 	for (int i = 1; i <= MaxClients; i++)
@@ -109,6 +125,7 @@ void Witch_ResetAll(bool issueReset)
 		g_bWitchStealth[i]    = false;
 		g_bWitchCrowning[i]   = false;
 		g_fWitchStealthDist[i]= 99999.0;
+		g_fWitchCmdCD[i]      = 0.0;
 	}
 	for (int k = 0; k < 8; k++)
 	{
@@ -124,6 +141,7 @@ void Witch_ClearClient(int client)
 	g_bWitchStealth[client]     = false;
 	g_bWitchCrowning[client]    = false;
 	g_fWitchStealthDist[client] = 99999.0;
+	g_fWitchCmdCD[client]       = 0.0;
 	if (g_iWitchCrownBot == client)
 	{
 		Witch_ClearCrown(false);
@@ -220,9 +238,10 @@ void Witch_TurnOffFlashlight(int bot)
 }
 
 // Used by combat.inc: prevents stray bullets aimed at zombies from passing within `clearance` of a calm Witch!
+// Uses cached calm Witch list -> O(1) zero-cost fast-path whenever no calm Witches exist!
 bool Witch_WouldShotDisturbCalm(const float startPos[3], const float endPos[3], float clearance = 64.0)
 {
-	if (!g_bWitchStealthEnable) return false;
+	if (!g_bWitchStealthEnable || g_iCalmWitchCount <= 0) return false;
 
 	float sx = endPos[0] - startPos[0];
 	float sy = endPos[1] - startPos[1];
@@ -231,13 +250,12 @@ bool Witch_WouldShotDisturbCalm(const float startPos[3], const float endPos[3], 
 	if (segLenSqr < 1.0) return false;
 
 	float clrSqr = clearance * clearance;
-	int witch = -1;
 	float wPos[3];
-	while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+	for (int w = 0; w < g_iCalmWitchCount; w++)
 	{
-		if (!Witch_IsAliveCalm(witch)) continue;
-		GetEntPropVector(witch, Prop_Send, "m_vecOrigin", wPos);
-		wPos[2] += 34.0;
+		wPos[0] = g_fCalmWitchPos[w][0];
+		wPos[1] = g_fCalmWitchPos[w][1];
+		wPos[2] = g_fCalmWitchPos[w][2] + 34.0;
 
 		// Quick bounding distance skip (> 1000u from shooter)
 		if (GetVectorDistance(startPos, wPos, true) > 1000000.0) continue;
@@ -269,16 +287,13 @@ bool Witch_WouldShotDisturbCalm(const float startPos[3], const float endPos[3], 
 // Used by horde_tactics.inc: prevents throwing Molotov / Pipebomb / Bile near an un-startled Witch!
 bool Witch_WouldBlastDisturbCalm(const float centerPos[3], float radius = 260.0)
 {
-	if (!g_bWitchStealthEnable) return false;
+	if (!g_bWitchStealthEnable || g_iCalmWitchCount <= 0) return false;
 
 	float radSqr = radius * radius;
-	int witch = -1;
-	float wPos[3];
-	while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+	for (int w = 0; w < g_iCalmWitchCount; w++)
 	{
-		if (!Witch_IsAliveCalm(witch)) continue;
-		GetEntPropVector(witch, Prop_Send, "m_vecOrigin", wPos);
-		if (FloatAbs(wPos[2] - centerPos[2]) <= 120.0 && GetVectorDistance(centerPos, wPos, true) <= radSqr)
+		if (FloatAbs(g_fCalmWitchPos[w][2] - centerPos[2]) <= 120.0
+			&& GetVectorDistance(centerPos, g_fCalmWitchPos[w], true) <= radSqr)
 		{
 			return true;
 		}
@@ -289,18 +304,14 @@ bool Witch_WouldBlastDisturbCalm(const float centerPos[3], float radius = 260.0)
 // Used by formation.inc: never place a bot's formation slot within 230u of an un-startled Witch!
 void Witch_PushSlotAwayFromCalm(int leader, float slotPos[3])
 {
-	if (!g_bWitchStealthEnable) return;
+	if (!g_bWitchStealthEnable || g_iCalmWitchCount <= 0) return;
 
-	int witch = -1;
-	float wPos[3];
-	while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+	for (int w = 0; w < g_iCalmWitchCount; w++)
 	{
-		if (!Witch_IsAliveCalm(witch)) continue;
-		GetEntPropVector(witch, Prop_Send, "m_vecOrigin", wPos);
-		if (FloatAbs(slotPos[2] - wPos[2]) > 96.0) continue;
+		if (FloatAbs(slotPos[2] - g_fCalmWitchPos[w][2]) > 96.0) continue;
 
-		float dx = slotPos[0] - wPos[0];
-		float dy = slotPos[1] - wPos[1];
+		float dx = slotPos[0] - g_fCalmWitchPos[w][0];
+		float dy = slotPos[1] - g_fCalmWitchPos[w][1];
 		float dXY = SquareRoot(dx * dx + dy * dy);
 		if (dXY >= 230.0) continue;
 
@@ -310,8 +321,8 @@ void Witch_PushSlotAwayFromCalm(int leader, float slotPos[3])
 		{
 			float rad = DegToRad(BotAI_NormalizeAngle(baseYaw + offsets[a]));
 			float cand[3];
-			cand[0] = wPos[0] + Cosine(rad) * 245.0;
-			cand[1] = wPos[1] + Sine(rad) * 245.0;
+			cand[0] = g_fCalmWitchPos[w][0] + Cosine(rad) * 245.0;
+			cand[1] = g_fCalmWitchPos[w][1] + Sine(rad) * 245.0;
 			cand[2] = slotPos[2];
 			if (BotAI_HasWalkableDirectPath(leader, slotPos, cand))
 			{
@@ -382,12 +393,14 @@ Action Witch_Timer_Tick(Handle timer)
 {
 	if (!g_bWitchStealthEnable && g_iWitchCrownMode <= 0)
 	{
-		Witch_ResetAll(true);
 		return Plugin_Continue;
 	}
 	if (!L4D_HasAnySurvivorLeftSafeArea())
 	{
-		Witch_ResetAll(false);
+		if (g_iCalmWitchCount > 0 || g_iWitchCrownBot > 0)
+		{
+			Witch_ResetAll(false);
+		}
 		return Plugin_Continue;
 	}
 
@@ -397,7 +410,7 @@ Action Witch_Timer_Tick(Handle timer)
 		g_iWitchManualRef = INVALID_ENT_REFERENCE;
 	}
 
-	// Collect all alive calm Witches in one fast pass
+	// Collect all alive calm Witches in one fast pass & refresh module cache for OnPlayerRunCmd
 	int calmWitches[8];
 	float calmPos[8][3];
 	float calmRage[8];
@@ -409,9 +422,11 @@ Action Witch_Timer_Tick(Handle timer)
 		if (!Witch_IsAliveCalm(ent)) continue;
 		calmWitches[calmCount] = ent;
 		GetEntPropVector(ent, Prop_Send, "m_vecOrigin", calmPos[calmCount]);
+		g_fCalmWitchPos[calmCount] = calmPos[calmCount];
 		calmRage[calmCount] = HasEntProp(ent, Prop_Send, "m_rage") ? GetEntPropFloat(ent, Prop_Send, "m_rage") : 0.0;
 		calmCount++;
 	}
+	g_iCalmWitchCount = calmCount;
 
 	// Step 1: Validate / Drive Active Shotgun Crowner
 	if (g_iWitchCrownBot > 0)
@@ -535,7 +550,7 @@ Action Witch_Timer_Tick(Handle timer)
 				if (L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
 				if (GetEntityMoveType(b) == MOVETYPE_LADDER) continue;
 				if (GetEntPropEnt(b, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(b, Prop_Send, "m_iCurrentUseAction") != 0) continue;
-				if (g_bHazardEscaping[b] || g_bFormationRescuing[b] || g_bTriggerActive[b] || g_bHordeThrowing[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b]) continue;
+				if (g_bHazardEscaping[b] || g_bFormationRescuing[b] || g_bTriggerActive[b] || g_bHordeThrowing[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b]) continue;
 
 				int wpn = -1, clip = 0;
 				char wpnCls[32];
@@ -654,6 +669,32 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 
 	float distXY = BotAI_GetDistXY(botPos, wPos);
 	float dist3D = GetVectorDistance(botPos, wPos);
+	float rage   = HasEntProp(wEnt, Prop_Send, "m_rage") ? GetEntPropFloat(wEnt, Prop_Send, "m_rage") : 0.0;
+	float now    = GetGameTime();
+
+	// If Witch went full rage while we are still far away (> 115u), hand over immediately to full-squad combat!
+	if (rage >= 0.99 && distXY > 115.0)
+	{
+		Witch_ClearCrown(true);
+		return false;
+	}
+
+	// Verify bot actually has its loaded shotgun equipped before ever firing!
+	int shotWpn = -1, shotClip = 0;
+	char shotCls[32];
+	int shotTier = Witch_GetShotgunTier(client, shotWpn, shotClip, shotCls);
+	if (shotTier == 0 || shotClip <= 0)
+	{
+		Witch_ClearCrown(true);
+		return false;
+	}
+
+	bool holdingShotgun = (GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon") == shotWpn);
+	if (!holdingShotgun && shotCls[0] != '\0' && now >= g_fWitchCrownLastSwap)
+	{
+		g_fWitchCrownLastSwap = now + 0.15;
+		FakeClientCommand(client, "use %s", shotCls);
+	}
 
 	// Always keep flashlight off during approach!
 	Witch_TurnOffFlashlight(client);
@@ -661,6 +702,7 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 	float dir[3], desiredAng[3];
 	MakeVectorFromPoints(botEye, wAim, dir);
 	GetVectorAngles(dir, desiredAng);
+	desiredAng[0] = BotAI_ClampFloat(desiredAng[0], -89.0, 89.0);
 	desiredAng[2] = 0.0;
 
 	// Fast, locked tracking onto Witch's center-mass
@@ -670,8 +712,9 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 	TeleportEntity(client, NULL_VECTOR, desiredAng, NULL_VECTOR);
 
 	float pointBlankDist = (g_iWitchCrownWpnTier == 2) ? 48.0 : 42.0;
+	bool emergencyBlast  = (rage >= 0.99 && distXY <= 115.0);
 
-	if (distXY <= pointBlankDist && FloatAbs(wPos[2] - botPos[2]) <= 48.0)
+	if ((distXY <= pointBlankDist || emergencyBlast) && FloatAbs(wPos[2] - botPos[2]) <= 56.0)
 	{
 		// POINT-BLANK CROWN SHOT! Crouch to tighten spread & align height, freeze movement, and blast center-mass!
 		vel[0] = 0.0;
@@ -679,10 +722,38 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 		buttons |= IN_DUCK;
 		buttons &= ~(IN_JUMP | IN_ATTACK2 | IN_RELOAD);
 
-		if (g_fWitchCrownFireStart <= 0.0) g_fWitchCrownFireStart = GetGameTime();
+		if (!holdingShotgun)
+		{
+			buttons &= ~IN_ATTACK;
+			return true;
+		}
 
-		// Wait 1 tick (~0.04s) for crouch + aim to settle before pulling the trigger
-		if ((GetGameTime() - g_fWitchCrownFireStart) >= 0.04)
+		// Friendly-fire guard before blasting calm Witch (skip guard if Witch is already raging at point-blank!)
+		bool teammateInFront = false;
+		if (!emergencyBlast)
+		{
+			Handle trFF = TR_TraceRayFilterEx(botEye, wAim, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, client);
+			if (TR_DidHit(trFF))
+			{
+				int hit = TR_GetEntityIndex(trFF);
+				if (hit > 0 && hit <= MaxClients && IsClientInGame(hit) && GetClientTeam(hit) == TEAM_SURVIVOR)
+				{
+					teammateInFront = true;
+				}
+			}
+			delete trFF;
+		}
+
+		if (teammateInFront)
+		{
+			buttons &= ~IN_ATTACK;
+			return true;
+		}
+
+		if (g_fWitchCrownFireStart <= 0.0) g_fWitchCrownFireStart = now;
+
+		// Wait 1 tick (~0.04s) for crouch + aim to settle before pulling the trigger (instant if already raging!)
+		if (emergencyBlast || (now - g_fWitchCrownFireStart) >= 0.04)
 		{
 			buttons |= IN_ATTACK;
 		}
@@ -725,6 +796,7 @@ bool Witch_OnPlayerRunCmd_Stealth(int client, int &buttons, float vel[3], const 
 {
 	if (!g_bWitchStealthEnable || !g_bWitchStealth[client] || g_bWitchCrowning[client]) return false;
 	if (!BotAI_IsAliveBot(client) || g_bHazardEscaping[client] || g_bFormationRescuing[client]) return false;
+	if (g_bCombatKitingTank[client] || g_bCombatFlankingRiot[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client]) return false;
 	if (GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 	if (L4D_IsPlayerIncapacitated(client) || L4D_IsPlayerPinned(client) || L4D_IsPlayerHangingFromLedge(client)) return false;
 
@@ -819,6 +891,16 @@ Action Witch_Cmd_Crown(int client, int args)
 {
 	if (!BotAI_IsAliveHuman(client)) return Plugin_Handled;
 
+	float now = GetGameTime();
+	if (now < g_fWitchCmdCD[client]) return Plugin_Handled;
+	g_fWitchCmdCD[client] = now + 2.0;
+
+	if (g_iWitchCrownMode <= 0)
+	{
+		PrintToChat(client, "\x04[女巫] \x01当前已关闭秒杀女巫功能 (l4d2_bot_ai_witch_crown = 0)。");
+		return Plugin_Handled;
+	}
+
 	float hPos[3], wPos[3];
 	GetClientAbsOrigin(client, hPos);
 
@@ -843,27 +925,45 @@ Action Witch_Cmd_Crown(int client, int args)
 		return Plugin_Handled;
 	}
 
+	GetEntPropVector(bestWitch, Prop_Send, "m_vecOrigin", wPos);
+
 	bool hasShotgunBot = false;
+	float bPos[3];
 	for (int b = 1; b <= MaxClients; b++)
 	{
-		if (!BotAI_IsAliveBot(b) || L4D_IsPlayerIncapacitated(b)) continue;
+		if (!BotAI_IsAliveBot(b) || L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
 		int wpn, clip;
 		char cls[32];
-		if (Witch_GetShotgunTier(b, wpn, clip, cls) > 0 && clip > 0)
-		{
-			hasShotgunBot = true;
-			break;
-		}
+		int tier = Witch_GetShotgunTier(b, wpn, clip, cls);
+		if (tier == 0) continue;
+		if ((tier == 2 && clip < 2) || (tier == 1 && clip < 1)) continue;
+
+		GetClientAbsOrigin(b, bPos);
+		if (FloatAbs(bPos[2] - wPos[2]) > 96.0 || GetVectorDistance(bPos, wPos) > 900.0) continue;
+
+		hasShotgunBot = true;
+		break;
 	}
 
 	if (!hasShotgunBot)
 	{
-		PrintToChat(client, "\x04[女巫] \x01当前没有手持装弹霰弹枪的存活 AI 可执行秒杀。");
+		PrintToChat(client, "\x04[女巫] \x01附近 900 距离内没有弹药充足且可用的霰弹枪 AI。");
 		return Plugin_Handled;
 	}
 
-	g_iWitchManualRef   = EntIndexToEntRef(bestWitch);
-	g_fWitchManualUntil = GetGameTime() + 10.0;
+	// Clear blacklist for manually commanded Witch so !crown always retries immediately
+	int wRef = EntIndexToEntRef(bestWitch);
+	for (int k = 0; k < 8; k++)
+	{
+		if (g_iWitchBLRef[k] == wRef)
+		{
+			g_iWitchBLRef[k]   = INVALID_ENT_REFERENCE;
+			g_fWitchBLUntil[k] = 0.0;
+		}
+	}
+
+	g_iWitchManualRef   = wRef;
+	g_fWitchManualUntil = now + 10.0;
 	PrintToChat(client, "\x04[女巫] \x01已指派霰弹枪 AI 上前贴脸秒杀女巫！");
 	return Plugin_Handled;
 }

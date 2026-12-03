@@ -9,6 +9,12 @@
 				"windows"	"112"
 				"linux"		"112"
 			}
+
+			"SurvivorReviveFriend::m_friend"
+			{
+				"windows"	"52"
+				"linux"		"52"
+			}
 		}
 
 		"Signatures"
@@ -18,7 +24,7 @@
 				"library"	"server"
 				"linux"		"@_ZNK8CInferno10IsTouchingEPK8CNavArea"
 				"mac"		"@_ZNK8CInferno10IsTouchingEPK8CNavArea"
-				"windows"	"\x55\x8B\xEC\x83\xEC\x10\x83\x7D\x08\x00"
+				"windows"	"\x55\x8B\xEC\x83\xEC\x10\x83\x7D\x08\x00\x53\x56\x57\x8B\xD9\x0F\x84\x2A\x2A\x2A\x2A\x83\xBB\x2A\x2A\x2A\x2A\x01"
 			}
 
 			"CNavArea::MarkAsBlocked"
@@ -26,7 +32,7 @@
 				"library"	"server"
 				"linux"		"@_ZN8CNavArea13MarkAsBlockedEiP11CBaseEntityb"
 				"mac"		"@_ZN8CNavArea13MarkAsBlockedEiP11CBaseEntityb"
-				"windows"	"\x55\x8B\xEC\x51\xF6\x05\x2A\x2A\x2A\x2A\x01"
+				"windows"	"\x55\x8B\xEC\x51\xF6\x05\x2A\x2A\x2A\x2A\x01\x53\x56\x8B\xF1\x75\x2A\x83\x0D\x2A\x2A\x2A\x2A\x01\x33\xC0"
 			}
 		}
 	}

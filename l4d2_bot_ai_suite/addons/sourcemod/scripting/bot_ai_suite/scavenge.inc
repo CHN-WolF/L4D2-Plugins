@@ -83,6 +83,10 @@ void Scavenge_Init()
 void Scavenge_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Scavenge_RefreshCvars();
+	if (!g_bScavEnable)
+	{
+		Scavenge_ResetAll(true);
+	}
 }
 
 void Scavenge_RefreshCvars()
@@ -292,6 +296,13 @@ bool Scavenge_IsCombatUnsafe(int bot, const float botPos[3], const float botEye[
 		}
 	}
 
+	// Fast-path skip: if Combat_Timer_SelectTargets cached nearest common > 200u within last 0.25s, skip full-map infected scan!
+	float now = GetGameTime();
+	if ((now - g_fBotNearestCommonTime[bot]) <= 0.25 && g_fBotNearestCommonDistSqr[bot] > 40000.0)
+	{
+		return false;
+	}
+
 	// Only count living common infected that actually have unobstructed LOS (not banging outside closed saferoom doors!)
 	int ci = -1;
 	float ciPos[3], ciChest[3];
@@ -369,7 +380,7 @@ bool Scavenge_BotNeedsKind(int bot, int kind, int ent = -1)
 			int flags = GetEntProp(primary, Prop_Send, "m_upgradeBitVec");
 			if ((flags & (L4D2_WEPUPGFLAG_INCENDIARY | L4D2_WEPUPGFLAG_EXPLOSIVE)) != 0) return false;
 
-			if (ent > MaxClients && IsValidEntity(ent) && HasEntProp(ent, Prop_Send, "m_iUsedBySurvivorsMask"))
+			if (bot <= 32 && ent > MaxClients && IsValidEntity(ent) && HasEntProp(ent, Prop_Send, "m_iUsedBySurvivorsMask"))
 			{
 				int mask = GetEntProp(ent, Prop_Send, "m_iUsedBySurvivorsMask");
 				if ((mask & (1 << (bot - 1))) != 0) return false;
@@ -496,61 +507,21 @@ int Scavenge_ClassifyEntity(int ent, const char[] cls, int &priority, char weapo
 	return ITEM_KIND_NONE;
 }
 
-Action Scavenge_Timer_Scan(Handle timer)
+// Collects candidate supply entities using targeted FindEntityByClassname (avoids scanning all 2048 entity slots!)
+void Scavenge_CollectByClass(const char[] cls, float now, float nearRangeSqr,
+	const float eligPos[MAXPLAYERS + 1][3], int eligCount,
+	int candEnts[SCAV_MAX_CANDS], int candKinds[SCAV_MAX_CANDS], int candPrio[SCAV_MAX_CANDS],
+	int candMaxClaims[SCAV_MAX_CANDS], float candPos[SCAV_MAX_CANDS][3], int &candCount)
 {
-	if (!g_bScavEnable) return Plugin_Continue;
+	if (candCount >= SCAV_MAX_CANDS) return;
 
-	float now = GetGameTime();
-
-	// 1. Gather all eligible bots needing at least one item FIRST (so we only collect items near them!)
-	int eligBots[MAXPLAYERS + 1];
-	float eligPos[MAXPLAYERS + 1][3];
-	float eligEye[MAXPLAYERS + 1][3];
-	bool eligInEndSafe[MAXPLAYERS + 1];
-	int eligCount = 0;
-
-	for (int bot = 1; bot <= MaxClients; bot++)
-	{
-		if (g_bScavengeActive[bot] || now < g_fScavNextScan[bot] || !Scavenge_IsEligibleBot(bot)) continue;
-
-		if (!Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT2)
-			&& !Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT3)
-			&& !Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT4)
-			&& !Scavenge_BotNeedsKind(bot, ITEM_KIND_LASER)
-			&& !Scavenge_BotNeedsKind(bot, ITEM_KIND_UPG_AMMO)
-			&& !Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT0))
-		{
-			continue;
-		}
-
-		GetClientAbsOrigin(bot, eligPos[eligCount]);
-		GetClientEyePosition(bot, eligEye[eligCount]);
-		if (Scavenge_IsCombatUnsafe(bot, eligPos[eligCount], eligEye[eligCount])) continue;
-
-		eligBots[eligCount]      = bot;
-		eligInEndSafe[eligCount] = L4D_IsInLastCheckpoint(bot);
-		eligCount++;
-	}
-
-	if (eligCount == 0) return Plugin_Continue;
-
-	// 2. Scan ALL entities on the map (NO global 64-entity truncation!), keeping only items near eligible bots!
-	int candEnts[SCAV_MAX_CANDS], candKinds[SCAV_MAX_CANDS], candPrio[SCAV_MAX_CANDS], candMaxClaims[SCAV_MAX_CANDS];
-	float candPos[SCAV_MAX_CANDS][3];
-	int candCount = 0;
-
-	int maxEnts = GetMaxEntities();
-	char cls[64], dummyGive[48];
-	float nearRangeSqr = (g_fScavRange + 100.0) * (g_fScavRange + 100.0);
+	char dummyGive[48];
 	float entPos[3];
-
-	for (int ent = MaxClients + 1; ent < maxEnts && candCount < SCAV_MAX_CANDS; ent++)
+	int ent = -1;
+	while ((ent = FindEntityByClassname(ent, cls)) != -1 && candCount < SCAV_MAX_CANDS)
 	{
 		if (!IsValidEntity(ent)) continue;
 		if (ent < sizeof(g_fScavEntIgnoreUntil) && g_fScavEntIgnoreUntil[ent] > now) continue;
-
-		GetEntityClassname(ent, cls, sizeof(cls));
-		if (cls[0] != 'w' && cls[0] != 'u') continue;
 
 		int prio = 0, itemCnt = 1;
 		int kind = Scavenge_ClassifyEntity(ent, cls, prio, dummyGive, itemCnt);
@@ -558,7 +529,6 @@ Action Scavenge_Timer_Scan(Handle timer)
 
 		GetEntPropVector(ent, Prop_Send, "m_vecOrigin", entPos);
 
-		// Proximity filter: only keep items actually within range of at least one eligible bot!
 		bool nearAnyBot = false;
 		for (int b = 0; b < eligCount; b++)
 		{
@@ -576,6 +546,125 @@ Action Scavenge_Timer_Scan(Handle timer)
 		candPrio[candCount]      = prio;
 		candMaxClaims[candCount] = itemCnt;
 		candCount++;
+	}
+}
+
+Action Scavenge_Timer_Scan(Handle timer)
+{
+	if (!g_bScavEnable) return Plugin_Continue;
+
+	float now = GetGameTime();
+
+	// 1. Gather all eligible bots needing at least one item FIRST (so we only scan needed item classes near them!)
+	int eligBots[MAXPLAYERS + 1];
+	float eligPos[MAXPLAYERS + 1][3];
+	float eligEye[MAXPLAYERS + 1][3];
+	bool eligInEndSafe[MAXPLAYERS + 1];
+	int eligCount = 0;
+
+	bool anyNeedSlot2 = false, anyNeedSlot3 = false, anyNeedSlot4 = false;
+	bool anyNeedLaser = false, anyNeedUpgAmmo = false, anyNeedSlot0 = false;
+
+	for (int bot = 1; bot <= MaxClients; bot++)
+	{
+		if (g_bScavengeActive[bot] || now < g_fScavNextScan[bot] || !Scavenge_IsEligibleBot(bot)) continue;
+
+		bool n2 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT2);
+		bool n3 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT3);
+		bool n4 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT4);
+		bool nL = Scavenge_BotNeedsKind(bot, ITEM_KIND_LASER);
+		bool nA = Scavenge_BotNeedsKind(bot, ITEM_KIND_UPG_AMMO);
+		bool n0 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT0);
+		if (!n2 && !n3 && !n4 && !nL && !nA && !n0) continue;
+
+		GetClientAbsOrigin(bot, eligPos[eligCount]);
+		GetClientEyePosition(bot, eligEye[eligCount]);
+		if (Scavenge_IsCombatUnsafe(bot, eligPos[eligCount], eligEye[eligCount])) continue;
+
+		if (n2) anyNeedSlot2   = true;
+		if (n3) anyNeedSlot3   = true;
+		if (n4) anyNeedSlot4   = true;
+		if (nL) anyNeedLaser   = true;
+		if (nA) anyNeedUpgAmmo = true;
+		if (n0) anyNeedSlot0   = true;
+
+		eligBots[eligCount]      = bot;
+		eligInEndSafe[eligCount] = L4D_IsInLastCheckpoint(bot);
+		eligCount++;
+	}
+
+	if (eligCount == 0) return Plugin_Continue;
+
+	// 2. Targeted classname scan ONLY for item categories actually needed by at least one eligible bot!
+	int candEnts[SCAV_MAX_CANDS], candKinds[SCAV_MAX_CANDS], candPrio[SCAV_MAX_CANDS], candMaxClaims[SCAV_MAX_CANDS];
+	float candPos[SCAV_MAX_CANDS][3];
+	int candCount = 0;
+	float nearRangeSqr = (g_fScavRange + 100.0) * (g_fScavRange + 100.0);
+
+	if (anyNeedLaser)
+	{
+		Scavenge_CollectByClass("upgrade_laser_sight", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedUpgAmmo)
+	{
+		Scavenge_CollectByClass("upgrade_ammo_incendiary", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+		Scavenge_CollectByClass("upgrade_ammo_explosive",  now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedSlot2 || anyNeedSlot3 || anyNeedSlot4 || anyNeedSlot0)
+	{
+		Scavenge_CollectByClass("weapon_spawn", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedSlot3)
+	{
+		static const char sSlot3[][40] = {
+			"weapon_first_aid_kit_spawn", "weapon_first_aid_kit",
+			"weapon_defibrillator_spawn", "weapon_defibrillator",
+			"weapon_upgradepack_incendiary_spawn", "weapon_upgradepack_incendiary",
+			"weapon_upgradepack_explosive_spawn",  "weapon_upgradepack_explosive"
+		};
+		for (int i = 0; i < sizeof(sSlot3); i++)
+			Scavenge_CollectByClass(sSlot3[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedSlot4)
+	{
+		static const char sSlot4[][32] = {
+			"weapon_pain_pills_spawn", "weapon_pain_pills",
+			"weapon_adrenaline_spawn", "weapon_adrenaline"
+		};
+		for (int i = 0; i < sizeof(sSlot4); i++)
+			Scavenge_CollectByClass(sSlot4[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedSlot2)
+	{
+		static const char sSlot2[][32] = {
+			"weapon_molotov_spawn",   "weapon_molotov",
+			"weapon_pipe_bomb_spawn", "weapon_pipe_bomb",
+			"weapon_vomitjar_spawn",  "weapon_vomitjar"
+		};
+		for (int i = 0; i < sizeof(sSlot2); i++)
+			Scavenge_CollectByClass(sSlot2[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedSlot0)
+	{
+		static const char sSlot0[][36] = {
+			"weapon_rifle_ak47_spawn",       "weapon_rifle_ak47",
+			"weapon_rifle_spawn",            "weapon_rifle",
+			"weapon_rifle_desert_spawn",     "weapon_rifle_desert",
+			"weapon_rifle_sg552_spawn",      "weapon_rifle_sg552",
+			"weapon_autoshotgun_spawn",      "weapon_autoshotgun",
+			"weapon_shotgun_spas_spawn",     "weapon_shotgun_spas",
+			"weapon_sniper_military_spawn",  "weapon_sniper_military",
+			"weapon_hunting_rifle_spawn",    "weapon_hunting_rifle",
+			"weapon_smg_silenced_spawn",     "weapon_smg_silenced",
+			"weapon_smg_spawn",              "weapon_smg",
+			"weapon_smg_mp5_spawn",          "weapon_smg_mp5",
+			"weapon_shotgun_chrome_spawn",   "weapon_shotgun_chrome",
+			"weapon_pumpshotgun_spawn",      "weapon_pumpshotgun",
+			"weapon_sniper_scout_spawn",     "weapon_sniper_scout",
+			"weapon_sniper_awp_spawn",       "weapon_sniper_awp"
+		};
+		for (int i = 0; i < sizeof(sSlot0); i++)
+			Scavenge_CollectByClass(sSlot0[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
 	}
 
 	if (candCount == 0) return Plugin_Continue;
@@ -596,7 +685,7 @@ Action Scavenge_Timer_Scan(Handle timer)
 			if (!inStartSafe && !inEndSafe && GetVectorDistance(eligPos[b], leaderPos) > g_fScavLeash) continue;
 		}
 
-		// End saferoom: allow grabbing supplies inside the saferoom (<= 280u), never walk back outside!
+		// End saferoom: allow grabbing supplies strictly INSIDE the saferoom (<= 280u), NEVER walk back outside!
 		float effRange = inEndSafe ? ((g_fScavRange < 280.0) ? g_fScavRange : 280.0) : g_fScavRange;
 
 		int bestIdx = -1;
@@ -619,6 +708,7 @@ Action Scavenge_Timer_Scan(Handle timer)
 
 			float dist3D = GetVectorDistance(eligPos[b], candPos[c]);
 			if (dist3D > effRange) continue;
+			if (inEndSafe && !L4D_IsPositionInLastCheckpoint(candPos[c])) continue;
 			if (hasLeader && !inStartSafe && !inEndSafe && GetVectorDistance(leaderPos, candPos[c]) > g_fScavLeash) continue;
 
 			// Multi-height LOS: blocks on closed saferoom doors & solid walls, passes over table edges/shelves!
@@ -700,7 +790,6 @@ Action Scavenge_Timer_Monitor(Handle timer)
 {
 	if (!g_bScavEnable)
 	{
-		Scavenge_ResetAll(true);
 		return Plugin_Continue;
 	}
 
@@ -825,7 +914,12 @@ void Scavenge_DoPickup(int bot, int ent, const char[] cls, int kind, const char[
 	{
 		int entRef = EntIndexToEntRef(ent);
 		AcceptEntityInput(ent, "Use", bot, bot);
-		Scavenge_AddBL(bot, entRef, 120.0);
+
+		// Verify bot actually received incendiary/explosive ammo before blacklisting for 120s (short 6s retry if obstructed!)
+		int primary = GetPlayerWeaponSlot(bot, 0);
+		bool gotAmmo = (primary != -1 && IsValidEntity(primary)
+			&& (GetEntProp(primary, Prop_Send, "m_upgradeBitVec") & (L4D2_WEPUPGFLAG_INCENDIARY | L4D2_WEPUPGFLAG_EXPLOSIVE)) != 0);
+		Scavenge_AddBL(bot, entRef, gotAmmo ? 120.0 : 6.0);
 		return;
 	}
 

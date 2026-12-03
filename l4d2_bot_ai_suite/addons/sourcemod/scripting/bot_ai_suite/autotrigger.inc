@@ -32,8 +32,11 @@ int   g_iTrigTargetRef[MAXPLAYERS + 1];
 int   g_iTrigTargetKind[MAXPLAYERS + 1];
 float g_fTrigTargetPos[MAXPLAYERS + 1][3];
 float g_fTrigStart[MAXPLAYERS + 1];
+float g_fTrigPressStart[MAXPLAYERS + 1];
 float g_fTrigPressUntil[MAXPLAYERS + 1];
 float g_fTrigLastMove[MAXPLAYERS + 1];
+bool  g_bTrigTimedEngaged[MAXPLAYERS + 1];
+float g_fTrigCmdCD[MAXPLAYERS + 1];
 
 float g_fTrigEntCooldown[2048];
 int   g_iTrigBLRef[MAXPLAYERS + 1][TRIG_MAX_BL];
@@ -69,6 +72,10 @@ void Trigger_Init()
 void Trigger_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Trigger_RefreshCvars();
+	if (!g_bTrigEnable)
+	{
+		Trigger_ResetAll(true);
+	}
 }
 
 void Trigger_RefreshCvars()
@@ -101,12 +108,17 @@ void Trigger_StopTimers()
 
 void Trigger_OnMapStart()
 {
+	Trigger_OnRoundStart();
+	Trigger_StartTimers();
+}
+
+void Trigger_OnRoundStart()
+{
 	Trigger_ResetAll(false);
 	for (int i = 0; i < sizeof(g_fTrigEntCooldown); i++)
 	{
 		g_fTrigEntCooldown[i] = 0.0;
 	}
-	Trigger_StartTimers();
 }
 
 void Trigger_ResetAll(bool issueReset)
@@ -115,6 +127,7 @@ void Trigger_ResetAll(bool issueReset)
 	{
 		Trigger_ClearBot(i, issueReset);
 		Trigger_ClearBL(i);
+		g_fTrigCmdCD[i] = 0.0;
 	}
 }
 
@@ -128,8 +141,10 @@ void Trigger_ClearBot(int client, bool issueReset)
 	g_iTrigTargetRef[client]      = INVALID_ENT_REFERENCE;
 	g_iTrigTargetKind[client]     = TRIG_KIND_NONE;
 	g_fTrigStart[client]          = 0.0;
+	g_fTrigPressStart[client]     = 0.0;
 	g_fTrigPressUntil[client]     = 0.0;
 	g_fTrigLastMove[client]       = 0.0;
+	g_bTrigTimedEngaged[client]   = false;
 
 	if (issueReset && wasBusy && BotAI_IsAliveBot(client) && !g_bHazardEscaping[client] && !g_bFormationRescuing[client])
 	{
@@ -187,8 +202,13 @@ bool Trigger_IsEligibleBot(int client)
 {
 	if (!BotAI_IsAliveBot(client)) return false;
 	if (L4D_IsPlayerIncapacitated(client) || L4D_IsPlayerHangingFromLedge(client) || L4D_IsPlayerPinned(client)) return false;
+	if (GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 	if (GetEntPropEnt(client, Prop_Send, "m_reviveTarget") > 0 || (!g_bTriggerPressingUse[client] && GetEntProp(client, Prop_Send, "m_iCurrentUseAction") != 0)) return false;
-	if (g_bHazardEscaping[client] || g_bFormationRescuing[client]) return false;
+	if (g_bHazardEscaping[client] || g_bFormationRescuing[client] || g_bWitchCrowning[client] || g_bDoorClosingBot[client]
+		|| g_bReviveGoing[client] || g_bEndZoneEntering[client] || g_bLadderWaiting[client] || g_bLadderClearing[client] || g_bHordeThrowing[client])
+	{
+		return false;
+	}
 	return true;
 }
 
@@ -266,7 +286,7 @@ int Trigger_Classify(int ent, bool allowFinale, bool ignoreCooldown, float entPo
 			int sf = GetEntProp(ent, Prop_Data, "m_spawnflags");
 			if ((sf & SF_BUTTON_LOCKED) != 0 || (sf & SF_BUTTON_USE_ACTIVATES) == 0) return TRIG_KIND_NONE;
 		}
-		if (HasEntProp(ent, Prop_Data, "m_toggle_state") && GetEntProp(ent, Prop_Data, "m_toggle_state") == 0) return TRIG_KIND_NONE;
+		if (HasEntProp(ent, Prop_Data, "m_toggle_state") && GetEntProp(ent, Prop_Data, "m_toggle_state") != 1) return TRIG_KIND_NONE;
 		if (Trigger_IsDecorative(ent)) return TRIG_KIND_NONE;
 		kind = TRIG_KIND_BUTTON;
 	}
@@ -379,7 +399,6 @@ Action Trigger_Timer_Monitor(Handle timer)
 {
 	if (!g_bTrigEnable)
 	{
-		Trigger_ResetAll(true);
 		return Plugin_Continue;
 	}
 
@@ -412,9 +431,61 @@ Action Trigger_Timer_Monitor(Handle timer)
 
 		if (g_bTriggerPressingUse[bot])
 		{
+			int kind = g_iTrigTargetKind[bot];
+			if (kind == TRIG_KIND_TIMED)
+			{
+				int useAct = GetEntProp(bot, Prop_Send, "m_iCurrentUseAction");
+				if (useAct != 0)
+				{
+					g_bTrigTimedEngaged[bot] = true;
+				}
+				else if (g_bTrigTimedEngaged[bot])
+				{
+					// Timed button bar finished naturally!
+					Trigger_Finish(bot, ent, kind, true);
+					continue;
+				}
+				else if ((now - g_fTrigPressStart[bot]) >= 1.5)
+				{
+					// Held +USE for 1.5s without ever starting the progress bar -> unreachable/obstructed, silently abort & blacklist!
+					Trigger_AddBL(bot, g_iTrigTargetRef[bot], 15.0);
+					Trigger_ClearBot(bot, true);
+					continue;
+				}
+			}
+			else if (kind == TRIG_KIND_BUTTON)
+			{
+				// If native +USE already toggled or locked the button, finish immediately WITHOUT double-firing AcceptEntityInput("Press")!
+				bool alreadyTriggered = ((HasEntProp(ent, Prop_Data, "m_bLocked") && GetEntProp(ent, Prop_Data, "m_bLocked") != 0)
+					|| (HasEntProp(ent, Prop_Data, "m_toggle_state") && GetEntProp(ent, Prop_Data, "m_toggle_state") != 1));
+				if (alreadyTriggered)
+				{
+					Trigger_Finish(bot, ent, kind, true);
+					continue;
+				}
+			}
+			else if (kind == TRIG_KIND_FINALE)
+			{
+				bool alreadyTriggered = ((HasEntProp(ent, Prop_Data, "m_bDisabled") && GetEntProp(ent, Prop_Data, "m_bDisabled") != 0)
+					|| L4D_IsFinaleEscapeInProgress());
+				if (alreadyTriggered)
+				{
+					Trigger_Finish(bot, ent, kind, true);
+					continue;
+				}
+			}
+
 			if (now >= g_fTrigPressUntil[bot])
 			{
-				Trigger_Finish(bot, ent, g_iTrigTargetKind[bot]);
+				if (kind == TRIG_KIND_TIMED && !g_bTrigTimedEngaged[bot])
+				{
+					Trigger_AddBL(bot, g_iTrigTargetRef[bot], 15.0);
+					Trigger_ClearBot(bot, true);
+				}
+				else
+				{
+					Trigger_Finish(bot, ent, kind, false);
+				}
 			}
 			continue;
 		}
@@ -447,6 +518,8 @@ void Trigger_StartPress(int bot, int ent, int kind)
 {
 	float now = GetGameTime();
 	g_bTriggerPressingUse[bot] = true;
+	g_fTrigPressStart[bot]     = now;
+	g_bTrigTimedEngaged[bot]   = false;
 
 	if (kind == TRIG_KIND_TIMED)
 	{
@@ -456,7 +529,7 @@ void Trigger_StartPress(int bot, int ent, int kind)
 			int v = GetEntProp(ent, Prop_Data, "m_nUseTime");
 			if (v > 0 && v <= 20) useTime = v;
 		}
-		g_fTrigPressUntil[bot] = now + float(useTime) + 0.6;
+		g_fTrigPressUntil[bot] = now + float(useTime) + 0.8;
 	}
 	else
 	{
@@ -464,25 +537,28 @@ void Trigger_StartPress(int bot, int ent, int kind)
 	}
 }
 
-void Trigger_Finish(int bot, int ent, int kind)
+void Trigger_Finish(int bot, int ent, int kind, bool alreadyFiredByUse)
 {
 	if (IsValidEntity(ent))
 	{
-		if (kind == TRIG_KIND_BUTTON)
+		if (!alreadyFiredByUse)
 		{
-			if (!HasEntProp(ent, Prop_Data, "m_bLocked") || GetEntProp(ent, Prop_Data, "m_bLocked") == 0)
+			if (kind == TRIG_KIND_BUTTON)
 			{
-				if (!HasEntProp(ent, Prop_Data, "m_toggle_state") || GetEntProp(ent, Prop_Data, "m_toggle_state") != 0)
+				if (!HasEntProp(ent, Prop_Data, "m_bLocked") || GetEntProp(ent, Prop_Data, "m_bLocked") == 0)
 				{
-					AcceptEntityInput(ent, "Press", bot, bot);
+					if (!HasEntProp(ent, Prop_Data, "m_toggle_state") || GetEntProp(ent, Prop_Data, "m_toggle_state") == 1)
+					{
+						AcceptEntityInput(ent, "Press", bot, bot);
+					}
 				}
 			}
-		}
-		else if (kind == TRIG_KIND_FINALE)
-		{
-			if (!HasEntProp(ent, Prop_Data, "m_bDisabled") || GetEntProp(ent, Prop_Data, "m_bDisabled") == 0)
+			else if (kind == TRIG_KIND_FINALE)
 			{
-				AcceptEntityInput(ent, "Use", bot, bot);
+				if (!HasEntProp(ent, Prop_Data, "m_bDisabled") || GetEntProp(ent, Prop_Data, "m_bDisabled") == 0)
+				{
+					AcceptEntityInput(ent, "Use", bot, bot);
+				}
 			}
 		}
 
@@ -536,6 +612,10 @@ Action Trigger_Cmd_Order(int client, int args)
 {
 	if (client <= 0 || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR || !IsPlayerAlive(client)) return Plugin_Handled;
 
+	float now = GetGameTime();
+	if (now < g_fTrigCmdCD[client]) return Plugin_Handled;
+	g_fTrigCmdCD[client] = now + 2.0;
+
 	float eyePos[3], eyeAng[3], aimPos[3], playerPos[3];
 	GetClientEyePosition(client, eyePos);
 	GetClientEyeAngles(client, eyeAng);
@@ -546,8 +626,11 @@ Action Trigger_Cmd_Order(int client, int args)
 	if (hasAim) TR_GetEndPosition(aimPos, tr);
 	delete tr;
 
-	int bestEnt = -1, bestKind = TRIG_KIND_NONE;
-	float bestPos[3], bestDist = 500.0;
+	int aimEnt = -1, aimKind = TRIG_KIND_NONE;
+	float aimBestPos[3], aimBestDist = 350.0;
+
+	int nearEnt = -1, nearKind = TRIG_KIND_NONE;
+	float nearBestPos[3], nearBestDist = 450.0;
 
 	static const char sClasses[3][32] = { "func_button", "func_button_timed", "trigger_finale" };
 	for (int k = 0; k < 3; k++)
@@ -559,17 +642,35 @@ Action Trigger_Cmd_Order(int client, int args)
 			int kind = Trigger_Classify(ent, true, true, pos);
 			if (kind == TRIG_KIND_NONE) continue;
 
-			float d = hasAim ? GetVectorDistance(aimPos, pos) : GetVectorDistance(playerPos, pos);
-			if (d > bestDist) d = GetVectorDistance(playerPos, pos);
-			if (d < bestDist)
+			if (hasAim)
 			{
-				bestDist = d;
-				bestEnt  = ent;
-				bestKind = kind;
-				bestPos  = pos;
+				float dAim = GetVectorDistance(aimPos, pos);
+				if (dAim < aimBestDist)
+				{
+					aimBestDist = dAim;
+					aimEnt      = ent;
+					aimKind     = kind;
+					aimBestPos  = pos;
+				}
+			}
+
+			float dPlayer = GetVectorDistance(playerPos, pos);
+			if (dPlayer < nearBestDist)
+			{
+				nearBestDist = dPlayer;
+				nearEnt      = ent;
+				nearKind     = kind;
+				nearBestPos  = pos;
 			}
 		}
 	}
+
+	// Strictly prefer crosshair-aimed trigger; only fall back to player-proximity trigger if crosshair wasn't near any trigger!
+	int bestEnt  = (aimEnt != -1) ? aimEnt : nearEnt;
+	int bestKind = (aimEnt != -1) ? aimKind : nearKind;
+	float bestPos[3];
+	if (aimEnt != -1) bestPos = aimBestPos;
+	else bestPos = nearBestPos;
 
 	if (bestEnt == -1)
 	{

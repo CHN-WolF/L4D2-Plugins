@@ -42,19 +42,20 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.7.2` (9-module unified architecture)
+- **Origin & Version**: Original, `v1.8.1` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
 
 | Command | Access | Description |
 | :--- | :---: | :--- |
-| `!formation` / `!formation 0\|1\|2` | Everyone | Displays the current formation or switches formation and **persists it back to the config file** |
+| `!formation` / `!formation 0\|1\|2` | Everyone | Displays the current formation or switches formation and **persists it back to the config file** (disk write can be restricted to admins via `l4d2_bot_ai_formation_save_admin_only`) |
 | `!buddy` | Everyone | Displays the current formation, each human player's assigned escort bots, and coverage sectors |
 | `!follow` | Everyone | Calls your assigned escort bots to immediately regroup and defend around you |
 | `!trigger` | Everyone | Dispatches the nearest idle bot to walk over and activate the targeted or nearby switch/finale radio |
+| `!crown` | Everyone | Orders a nearby loaded shotgun bot to walk up and point-blank crown a calm Witch |
 
-#### ConVar Reference (89 ConVars)
+#### ConVar Reference (93 ConVars)
 
 ##### 1.1 Human-Like Combat & Vision (`combat.inc`, 22 ConVars)
 
@@ -83,7 +84,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance while firing and routing around obstacles |
 | `l4d2_bot_ai_combat_tank_safe_dist` | `"460.0"` | Minimum safe distance maintained from Tanks |
 
-##### 1.2 Escort Formation, Fireline Avoidance, Elevation & SI Marking (`formation.inc` / core, 19 ConVars)
+##### 1.2 Escort Formation, Fireline Avoidance, Elevation & SI Marking (`formation.inc` / core, 20 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -96,6 +97,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_formation_tank_range` | `"650.0"` | Allow free kiting/positioning when a Tank is within this distance |
 | `l4d2_bot_ai_formation_overwatch` | `"1"` | Smooth sector scanning while out of combat |
 | `l4d2_bot_ai_formation_announce` | `"1"` | Notify players privately when escort assignments change |
+| `l4d2_bot_ai_formation_save_admin_only` | `"0"` | `0` = any player's `!formation` persists to cfg, `1` = only admins may write disk cfg |
 | `l4d2_bot_ai_formation_teleport_dist` | `"0.0"` | Teleport stuck bots lagging beyond this distance for 8s (`0.0` = disabled) |
 | `l4d2_bot_ai_avoid_fireline` | `"1"` | Actively avoid human lines of fire (never cross muzzles; crouch in narrow 1-lane halls) |
 | `l4d2_bot_ai_elevation_regroup` | `"1"` | Prioritize moving onto the human's elevated platform/stairs during waves |
@@ -131,7 +133,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_trigger_announce` | `"1"` | Announce in chat when a bot triggers a switch |
 | `l4d2_bot_ai_trigger_auto_mark` | `"1"` | Automatically mark triggered switch positions via `l4d2_item_hint` |
 
-##### 1.4 Physical Door Closing, Hazard Avoidance, Safe Revive, Horde Tactics & Radio Fix (29 ConVars)
+##### 1.4 Physical Door Closing, Hazard Avoidance, Safe Revive, Horde Tactics, Witch Control & Radio Fix (32 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -163,6 +165,9 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_horde_grenade_cd` | `"15.0"` | Minimum team-wide cooldown between AI grenade throws (seconds) |
 | `l4d2_bot_ai_horde_grenade_min_mob` | `"8"` | Minimum rushing mob size required to trigger horde grenades |
 | `l4d2_bot_ai_horde_save_molo_tank` | `"1"` | Reserve Molotovs for Tanks until chapter Tank encounters are dead (and on finales), then throw at Tanks |
+| `l4d2_bot_ai_witch_stealth` | `"1"` | Turn off flashlights, walk/crouch quietly around calm Witches, and avoid shooting/blasting near them |
+| `l4d2_bot_ai_witch_crown` | `"1"` | Shotgun Witch crowning mode (`0` = off, `1` = smart — respects sneaking humans, `2` = aggressive) |
+| `l4d2_bot_ai_witch_crown_range` | `"420.0"` | Maximum range for a shotgun bot to approach and point-blank crown a calm Witch |
 | `l4d2_bot_ai_saferoom_radio_fix` | `"1"` | Fix the saferoom Talk-lock bug that prevents players from using Z/X radio commands |
 
 ---

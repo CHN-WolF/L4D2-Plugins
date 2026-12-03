@@ -1,5 +1,5 @@
 // ====================================================================================================
-// Module 6: Per-Human Fair Splitting, 3 Persistent Formations, SI Voice Callouts & Pin Rescue
+// Module 7: Per-Human Fair Splitting, 3 Persistent Formations, SI Voice Callouts & Pin Rescue
 // ====================================================================================================
 
 #define FORM_REAR_360  0 // 身后360度侍卫菱形 (默认)
@@ -24,6 +24,7 @@ ConVar g_hFormAnnounce;
 ConVar g_hFormSIAutoMark;
 ConVar g_hFormLadderQueue;
 ConVar g_hFormElevRegroup;
+ConVar g_hFormSaveAdminOnly;
 
 bool  g_bFormEnable = true;
 int   g_iFormMode = FORM_REAR_360;
@@ -45,6 +46,7 @@ bool  g_bFormAnnounce = true;
 bool  g_bFormSIAutoMark = true;
 bool  g_bFormLadderQueue = true;
 bool  g_bFormElevRegroup = true;
+bool  g_bFormSaveAdminOnly = false;
 
 int   g_iFormSlotIdx[MAXPLAYERS + 1];
 int   g_iFormSlotTotal[MAXPLAYERS + 1];
@@ -59,13 +61,13 @@ float g_fFormRecentDamage[MAXPLAYERS + 1];
 
 float g_fFormLeaderYaw[MAXPLAYERS + 1];
 bool  g_bFormLeaderYawInit[MAXPLAYERS + 1];
-float g_fFormLeaderTurnStart[MAXPLAYERS + 1];
 float g_fFormAnchorPos[MAXPLAYERS + 1][3];
 bool  g_bFormLeaderStationary[MAXPLAYERS + 1];
 
 bool  g_bFormFollowing[MAXPLAYERS + 1];
 float g_fFormPulseEnd[MAXPLAYERS + 1];
 float g_fFormFarSince[MAXPLAYERS + 1];
+float g_fFormCmdCD[MAXPLAYERS + 1];
 
 int   g_iFormRescueVictim[MAXPLAYERS + 1];
 int   g_iFormRescueAttacker[MAXPLAYERS + 1];
@@ -105,6 +107,9 @@ float g_fLadderClearUntil[MAXPLAYERS + 1];
 float g_fLadderClearAnchor[MAXPLAYERS + 1][3];
 float g_fLadderClearGoal[MAXPLAYERS + 1][3];
 float g_fLadderPauseStart[MAXPLAYERS + 1];
+bool  g_bLadderNeedClear[MAXPLAYERS + 1];
+float g_fLadderNeedClearPos[MAXPLAYERS + 1][3];
+float g_fLadderNextRecord[MAXPLAYERS + 1];
 
 // Ending saferoom / single-door train entry & doorway-unblocking state
 float g_fEndZoneLastPos[MAXPLAYERS + 1][3];
@@ -142,8 +147,9 @@ void Formation_Init()
 	g_hFormTeleportDist = CreateConVar("l4d2_bot_ai_formation_teleport_dist", "0.0", "[护卫阵型] BOT卡图落后超此距离持续8秒自动传送跟队(0=关闭不传送)", FCVAR_NOTIFY, true, 0.0, true, 5000.0);
 	g_hFormAnnounce     = CreateConVar("l4d2_bot_ai_formation_announce", "1", "[护卫阵型] 0=静默, 1=专属护卫分配变更时私信提示", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hFormSIAutoMark   = CreateConVar("l4d2_bot_ai_si_auto_mark", "1", "[特感报点] 0=关闭, 1=电脑真实视野发现特感/Tank/Witch时自动调用标记插件(l4d2_item_hint)标记，不透视不刷屏", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hFormLadderQueue  = CreateConVar("l4d2_bot_ai_ladder_queue", "1", "[护卫阵型] 0=关闭, 1=爬梯子时AI逐个依次攀爬，等待的AI原地掩护不拥堵梯口", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hFormElevRegroup  = CreateConVar("l4d2_bot_ai_elevation_regroup", "1", "[护卫阵型] 0=关闭, 1=人类在楼梯上方/高台等不同高度平台时，刷怪期间AI也优先跟上同一平台形成防线", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hFormLadderQueue   = CreateConVar("l4d2_bot_ai_ladder_queue", "1", "[护卫阵型] 0=关闭, 1=爬梯子时AI逐个依次攀爬，等待的AI原地掩护不拥堵梯口", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hFormElevRegroup   = CreateConVar("l4d2_bot_ai_elevation_regroup", "1", "[护卫阵型] 0=关闭, 1=人类在楼梯上方/高台等不同高度平台时，刷怪期间AI也优先跟上同一平台形成防线", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hFormSaveAdminOnly = CreateConVar("l4d2_bot_ai_formation_save_admin_only", "0", "[护卫阵型] 0=所有玩家!formation均可回写配置永久保存, 1=仅管理员可回写磁盘cfg(公服防滥用)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_hFormEnable.AddChangeHook(Formation_OnCvarChanged);
 	g_hFormMode.AddChangeHook(Formation_OnCvarChanged);
@@ -163,6 +169,7 @@ void Formation_Init()
 	g_hFormSIAutoMark.AddChangeHook(Formation_OnCvarChanged);
 	g_hFormLadderQueue.AddChangeHook(Formation_OnCvarChanged);
 	g_hFormElevRegroup.AddChangeHook(Formation_OnCvarChanged);
+	g_hFormSaveAdminOnly.AddChangeHook(Formation_OnCvarChanged);
 
 	RegConsoleCmd("sm_buddy", Formation_Cmd_Buddy, "查看当前专属护卫BOT分配与防区扇面");
 	RegConsoleCmd("sm_follow", Formation_Cmd_Follow, "呼叫专属护卫BOT立刻回防阵位");
@@ -192,6 +199,15 @@ void Formation_Init()
 void Formation_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Formation_RefreshCvars();
+	// Sync pinned user mode when external plugins (e.g. l4d2_vote_change) update l4d2_bot_ai_formation_mode!
+	if (convar == g_hFormMode && g_bFormUserPinned)
+	{
+		g_iFormUserMode = g_iFormMode;
+	}
+	if (!g_bFormEnable)
+	{
+		Formation_ResetAll(true);
+	}
 }
 
 void Formation_OnConfigsExecuted()
@@ -228,8 +244,9 @@ void Formation_RefreshCvars()
 	g_fFormTeleportDist = g_hFormTeleportDist.FloatValue;
 	g_bFormAnnounce     = g_hFormAnnounce.BoolValue;
 	g_bFormSIAutoMark   = g_hFormSIAutoMark.BoolValue;
-	g_bFormLadderQueue  = g_hFormLadderQueue.BoolValue;
-	g_bFormElevRegroup  = g_hFormElevRegroup.BoolValue;
+	g_bFormLadderQueue   = g_hFormLadderQueue.BoolValue;
+	g_bFormElevRegroup   = g_hFormElevRegroup.BoolValue;
+	g_bFormSaveAdminOnly = g_hFormSaveAdminOnly.BoolValue;
 }
 
 void Formation_StartTimers()
@@ -309,6 +326,44 @@ void Formation_RecordObservedLadder(const float pos[3], float now)
 	}
 }
 
+void Formation_ClearClient(int client)
+{
+	if (client <= 0 || client > MaxClients) return;
+	Formation_ReleaseFollow(client, false);
+	Formation_ClearRescue(client, false);
+	g_iFormationLeader[client]      = 0;
+	g_iFormSlotIdx[client]          = 0;
+	g_iFormSlotTotal[client]        = 0;
+	g_bFormCanOverwatch[client]     = false;
+	g_bFormStrafeSlot[client]       = false;
+	g_fFormRecentCombat[client]     = 0.0;
+	g_fFormRecentDamage[client]     = 0.0;
+	g_bFormLeaderYawInit[client]    = false;
+	g_bFormLeaderStationary[client] = true;
+	g_fFormPulseEnd[client]         = 0.0;
+	g_fFormFarSince[client]         = 0.0;
+	g_fFormCmdCD[client]            = 0.0;
+	g_fFormSIVoiceCDUntil[client]   = 0.0;
+	g_fFormSIMarkCDUntil[client]    = 0.0;
+	g_bLadderWaiting[client]        = false;
+	g_bLadderClearing[client]       = false;
+	g_bLadderNeedClear[client]      = false;
+	g_fLadderNextRecord[client]     = 0.0;
+	g_bEndZoneEntering[client]      = false;
+	g_bWasOnLadder[client]          = false;
+	g_fLadderClearUntil[client]     = 0.0;
+	g_fLadderPauseStart[client]     = 0.0;
+	g_fHumanLastLadderTime[client]  = 0.0;
+	g_fEndZoneProgressTime[client]  = 0.0;
+	g_fEndZoneNativeUntil[client]   = 0.0;
+	g_bEndDoorYielding[client]      = false;
+	g_bReviveGoing[client]          = false;
+	g_iReviveAssistTarget[client]   = 0;
+	g_fReviveLastDist[client]       = 0.0;
+	g_fReviveStallStart[client]     = 0.0;
+	g_fReviveNudgeUntil[client]     = 0.0;
+}
+
 void Formation_ResetAll(bool issueReset)
 {
 	g_fFormNextGlobalVoice = 0.0;
@@ -329,66 +384,13 @@ void Formation_ResetAll(bool issueReset)
 	{
 		Formation_ReleaseFollow(i, issueReset);
 		Formation_ClearRescue(i, issueReset);
-		g_iFormationLeader[i]     = 0;
-		g_iFormSlotIdx[i]         = 0;
-		g_iFormSlotTotal[i]       = 0;
-		g_bFormCanOverwatch[i]    = false;
-		g_bFormStrafeSlot[i]      = false;
-		g_fFormRecentCombat[i]    = 0.0;
-		g_fFormRecentDamage[i]    = 0.0;
-		g_bFormLeaderYawInit[i]    = false;
-		g_fFormLeaderTurnStart[i]  = 0.0;
-		g_bFormLeaderStationary[i] = true;
-		g_fFormPulseEnd[i]        = 0.0;
-		g_fFormFarSince[i]        = 0.0;
-		g_fFormSIVoiceCDUntil[i]  = 0.0;
-		g_fFormSIMarkCDUntil[i]   = 0.0;
-		g_bLadderWaiting[i]       = false;
-		g_bLadderClearing[i]      = false;
-		g_bEndZoneEntering[i]     = false;
-		g_bWasOnLadder[i]         = false;
-		g_fLadderClearUntil[i]    = 0.0;
-		g_fLadderPauseStart[i]    = 0.0;
-		g_fHumanLastLadderTime[i] = 0.0;
-		g_fEndZoneProgressTime[i] = 0.0;
-		g_fEndZoneNativeUntil[i]  = 0.0;
-		g_bEndDoorYielding[i]     = false;
-		g_bReviveGoing[i]         = false;
-		g_iReviveAssistTarget[i]  = 0;
-		g_fReviveLastDist[i]      = 0.0;
-		g_fReviveStallStart[i]    = 0.0;
-		g_fReviveNudgeUntil[i]    = 0.0;
+		Formation_ClearClient(i);
 	}
 }
 
 void Formation_OnClientDisconnect(int client)
 {
-	Formation_ReleaseFollow(client, false);
-	Formation_ClearRescue(client, false);
-	g_iFormationLeader[client]     = 0;
-	g_bFormLeaderYawInit[client]    = false;
-	g_bFormLeaderStationary[client] = true;
-	g_bFormCanOverwatch[client]    = false;
-	g_bFormStrafeSlot[client]      = false;
-	g_fFormRecentCombat[client]    = 0.0;
-	g_fFormRecentDamage[client]    = 0.0;
-	g_fFormSIVoiceCDUntil[client]  = 0.0;
-	g_fFormSIMarkCDUntil[client]   = 0.0;
-	g_bLadderWaiting[client]       = false;
-	g_bLadderClearing[client]      = false;
-	g_bEndZoneEntering[client]     = false;
-	g_bWasOnLadder[client]         = false;
-	g_fLadderClearUntil[client]    = 0.0;
-	g_fLadderPauseStart[client]    = 0.0;
-	g_fHumanLastLadderTime[client] = 0.0;
-	g_fEndZoneProgressTime[client] = 0.0;
-	g_fEndZoneNativeUntil[client]  = 0.0;
-	g_bEndDoorYielding[client]     = false;
-	g_bReviveGoing[client]         = false;
-	g_iReviveAssistTarget[client]  = 0;
-	g_fReviveLastDist[client]      = 0.0;
-	g_fReviveStallStart[client]    = 0.0;
-	g_fReviveNudgeUntil[client]    = 0.0;
+	Formation_ClearClient(client);
 	if (g_iLadderTurnBot == client)
 	{
 		g_iLadderTurnBot     = 0;
@@ -705,7 +707,29 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 		if (g_bHazardEscaping[bot]) continue;
 
 		GetClientAbsOrigin(bot, botPos);
-		if (GetVectorDistance(botPos, victimPos) > g_fFormPinRange) continue;
+		float newDist = GetVectorDistance(botPos, victimPos);
+		if (newDist > g_fFormPinRange) continue;
+
+		// Multi-pin protection: if this bot is ALREADY rescuing another closer still-pinned teammate, don't yank it away!
+		if (g_bFormationRescuing[bot] && g_iFormRescueVictim[bot] != victim)
+		{
+			int curVic = g_iFormRescueVictim[bot];
+			if (curVic > 0 && curVic <= MaxClients && IsClientInGame(curVic) && IsPlayerAlive(curVic) && L4D_IsPlayerPinned(curVic))
+			{
+				float curVicPos[3];
+				GetClientAbsOrigin(curVic, curVicPos);
+				if (GetVectorDistance(botPos, curVicPos) <= (newDist + 160.0))
+				{
+					continue;
+				}
+			}
+		}
+
+		// Immediately abort lower-priority tasks so Priority 1~1.5 RunCmd overrides never delay rescue!
+		if (g_bDoorClosingBot[bot]) Saferoom_ClearBot(bot, false);
+		if (g_bTriggerActive[bot])  Trigger_ClearBot(bot, false);
+		if (g_bScavengeActive[bot]) Scavenge_ClearBot(bot, false);
+		if (g_bWitchCrowning[bot])  Witch_ClearCrown(false);
 
 		g_bFormFollowing[bot]      = false;
 		g_bFormStrafeSlot[bot]     = false;
@@ -733,6 +757,10 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 
 void Formation_Event_Freed(Event event, const char[] name, bool dontBroadcast)
 {
+	// Charger carry -> pummel transition fires charger_carry_end right before charger_pummel_start:
+	// Let the 0.15s MonitorRescue timer verify !L4D_IsPlayerPinned instead of causing rescue jitter!
+	if (strcmp(name, "charger_carry_end") == 0) return;
+
 	int victim   = GetClientOfUserId(event.GetInt("victim"));
 	int attacker = GetClientOfUserId(event.GetInt("userid"));
 
@@ -956,7 +984,6 @@ void Formation_UpdateHeading(int leader, float now)
 		g_fFormAnchorPos[leader]        = leaderPos;
 		g_bFormLeaderYawInit[leader]    = true;
 		g_bFormLeaderStationary[leader] = true;
-		g_fFormLeaderTurnStart[leader]  = 0.0;
 		return;
 	}
 
@@ -967,7 +994,6 @@ void Formation_UpdateHeading(int leader, float now)
 	{
 		g_bFormLeaderStationary[leader] = false;
 		g_fFormAnchorPos[leader]        = leaderPos;
-		g_fFormLeaderTurnStart[leader]  = 0.0;
 
 		float velYaw = RadToDeg(ArcTangent2(vel[1], vel[0]));
 		float moveVsEye = FloatAbs(BotAI_NormalizeAngle(velYaw - desiredYaw));
@@ -988,7 +1014,6 @@ void Formation_UpdateHeading(int leader, float now)
 
 	// Stationary or tiny in-place micro-step: lock formation heading!
 	g_bFormLeaderStationary[leader] = (speedXY < 45.0 || movedFromAnchor < 45.0);
-	g_fFormLeaderTurnStart[leader]  = 0.0;
 }
 
 void Formation_GetModeName(int mode, char buffer[48])
@@ -1242,7 +1267,7 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 	outPos = leaderPos;
 }
 
-bool Formation_HasMajorThreat(const float botPos[3])
+bool Formation_HasMajorThreat(const float botPos[3], const float enragedWitchPos[8][3], int enragedWitchCount)
 {
 	float sPos[3];
 	for (int i = 1; i <= MaxClients; i++)
@@ -1271,15 +1296,9 @@ bool Formation_HasMajorThreat(const float botPos[3])
 		}
 	}
 
-	int witch = -1;
-	float wPos[3];
-	while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+	for (int w = 0; w < enragedWitchCount; w++)
 	{
-		if (IsValidEntity(witch) && GetEntPropFloat(witch, Prop_Send, "m_rage") >= 0.99)
-		{
-			GetEntPropVector(witch, Prop_Send, "m_vecOrigin", wPos);
-			if (GetVectorDistance(botPos, wPos, true) <= 202500.0) return true;
-		}
+		if (GetVectorDistance(botPos, enragedWitchPos[w], true) <= 202500.0) return true;
 	}
 
 	return false;
@@ -1510,6 +1529,16 @@ void Formation_UpdateLadderQueue(float now)
 				if (curPos[2] >= g_fBotLastLadderPos[i][2] - 28.0)
 				{
 					Formation_TriggerLadderClear(i, g_fBotLastLadderPos[i], now);
+				}
+			}
+
+			// Consume deferred ladder-rim clear requests flagged from OnPlayerRunCmd (keeps RunCmd frame-time flat!)
+			if (IsFakeClient(i) && g_bLadderNeedClear[i])
+			{
+				g_bLadderNeedClear[i] = false;
+				if (!g_bLadderClearing[i])
+				{
+					Formation_TriggerLadderClear(i, g_fLadderNeedClearPos[i], now);
 				}
 			}
 
@@ -1821,7 +1850,6 @@ Action Formation_Timer_Update(Handle timer)
 {
 	if (!g_bFormEnable)
 	{
-		Formation_ResetAll(true);
 		return Plugin_Continue;
 	}
 	if (!L4D_HasAnySurvivorLeftSafeArea()) return Plugin_Continue;
@@ -1835,6 +1863,28 @@ Action Formation_Timer_Update(Handle timer)
 	// Update strict one-by-one ladder queue & ledge/incap revive yield BEFORE computing formation movement!
 	Formation_UpdateLadderQueue(now);
 	Formation_UpdateReviveAssist(now);
+
+	// Single-pass collection of living commons & enraged Witches (eliminates 3x per-bot full-map entity scans!)
+	float ciPos[128][3];
+	int ciCount = 0;
+	int ent = -1;
+	while ((ent = FindEntityByClassname(ent, "infected")) != -1 && ciCount < 128)
+	{
+		if (!IsValidEntity(ent)) continue;
+		if (GetEntProp(ent, Prop_Data, "m_lifeState") != 0 || GetEntProp(ent, Prop_Data, "m_iHealth") <= 0) continue;
+		GetEntPropVector(ent, Prop_Send, "m_vecOrigin", ciPos[ciCount++]);
+	}
+
+	float enragedWitchPos[8][3];
+	int enragedWitchCount = 0;
+	ent = -1;
+	while ((ent = FindEntityByClassname(ent, "witch")) != -1 && enragedWitchCount < 8)
+	{
+		if (!IsValidEntity(ent)) continue;
+		if (GetEntPropFloat(ent, Prop_Send, "m_rage") < 0.99) continue;
+		if (HasEntProp(ent, Prop_Data, "m_iHealth") && GetEntProp(ent, Prop_Data, "m_iHealth") <= 0) continue;
+		GetEntPropVector(ent, Prop_Send, "m_vecOrigin", enragedWitchPos[enragedWitchCount++]);
+	}
 
 	float botPos[3], leaderPos[3], slotPos[3];
 	char dummySector[28];
@@ -1892,18 +1942,16 @@ Action Formation_Timer_Update(Handle timer)
 			continue;
 		}
 
-		bool inStartSaferoom = (!L4D_HasAnySurvivorLeftSafeArea() && L4D_IsInFirstCheckpoint(bot) && L4D_IsInFirstCheckpoint(leader));
-		if (inStartSaferoom)
-		{
-			Formation_ReleaseFollow(bot, true);
-			g_bFormStrafeSlot[bot]   = false;
-			g_bFormCanOverwatch[bot] = false;
-			g_fFormFarSince[bot]     = 0.0;
-			continue;
-		}
-
 		GetClientAbsOrigin(bot, botPos);
 		GetClientAbsOrigin(leader, leaderPos);
+
+		// Compute nearest living common squared distance ONCE for this bot (reused for all range checks below!)
+		float nearestCiSqr = 99999999.0;
+		for (int c = 0; c < ciCount; c++)
+		{
+			float dSqr = GetVectorDistance(botPos, ciPos[c], true);
+			if (dSqr < nearestCiSqr) nearestCiSqr = dSqr;
+		}
 
 		// Dedicated Ending Saferoom / Single-Door Train Car / Finale Rescue Vehicle Entry Logic!
 		// Never apply radial formation offsets or straight-line wall strafing when human is inside the end zone!
@@ -1997,7 +2045,7 @@ Action Formation_Timer_Update(Handle timer)
 				}
 			}
 
-			bool pointBlank = BotAI_HasLivingCommonWithin(botPos, 5184.0); // 72^2
+			bool pointBlank = (nearestCiSqr <= 5184.0); // 72^2
 			bool tankClose  = Horde_HasTankNear(botPos, 210.0);
 			if (pointBlank || tankClose || g_bCombatFlankingRiot[bot] || g_bCombatKitingTank[bot])
 			{
@@ -2064,8 +2112,8 @@ Action Formation_Timer_Update(Handle timer)
 		bool elevationSplit   = (g_bFormElevRegroup && leaderGrounded && heightDiff >= 68.0);
 		bool hordeSpreadSplit = (g_bFormElevRegroup && g_bHordeActive && leaderGrounded && distToLeader >= 210.0);
 
-		bool majorThreat = Formation_HasMajorThreat(botPos);
-		bool closeCommon = BotAI_HasLivingCommonWithin(botPos, 67600.0); // 260^2
+		bool majorThreat = Formation_HasMajorThreat(botPos, enragedWitchPos, enragedWitchCount);
+		bool closeCommon = (nearestCiSqr <= 67600.0); // 260^2
 		bool recentDmg   = (now < g_fFormRecentDamage[bot]);
 
 		if (!elevationSplit && !hordeSpreadSplit)
@@ -2116,7 +2164,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (guardingVIP && distToLeader <= 500.0 && !elevationSplit)
 		{
 			Formation_ReleaseFollow(bot, true);
-			if (g_bFormOverwatch && !majorThreat && now >= g_fFormRecentCombat[bot] && !BotAI_HasLivingCommonWithin(botPos, 360000.0))
+			if (g_bFormOverwatch && !majorThreat && now >= g_fFormRecentCombat[bot] && nearestCiSqr > 360000.0)
 			{
 				g_bFormCanOverwatch[bot] = true;
 			}
@@ -2127,7 +2175,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (distToSlot <= stopMargin && heightDiff < 56.0)
 		{
 			Formation_ReleaseFollow(bot, true);
-			if (g_bFormOverwatch && !majorThreat && now >= g_fFormRecentCombat[bot] && !BotAI_HasLivingCommonWithin(botPos, 360000.0))
+			if (g_bFormOverwatch && !majorThreat && now >= g_fFormRecentCombat[bot] && nearestCiSqr > 360000.0)
 			{
 				g_bFormCanOverwatch[bot] = true;
 			}
@@ -2137,7 +2185,7 @@ Action Formation_Timer_Update(Handle timer)
 		// During an open-ground horde, keep holding !formation tightly around human while shooting (only pause if zombie < 95u!)
 		// Strict player-hull walkable path check: NEVER straight-line strafe into train walls, props, closed doors, or dropoffs!
 		float strafeCommonSqr = g_bHordeActive ? 9025.0 : 32400.0;
-		bool canDirectStrafe = (!recentDmg && !majorThreat && !BotAI_HasLivingCommonWithin(botPos, strafeCommonSqr)
+		bool canDirectStrafe = (!recentDmg && !majorThreat && nearestCiSqr > strafeCommonSqr
 			&& distToSlot <= 400.0
 			&& FloatAbs(slotPos[2] - botPos[2]) <= 48.0
 			&& GetEntityMoveType(bot) != MOVETYPE_LADDER
@@ -2191,7 +2239,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (elevationSplit || hordeSpreadSplit)
 		{
 			bool tankNear = (g_fFormTankSqr > 0.0 && Horde_HasTankNear(botPos, SquareRoot(g_fFormTankSqr)));
-			bool pointBlankSlap = BotAI_HasLivingCommonWithin(botPos, 6084.0); // 78^2
+			bool pointBlankSlap = (nearestCiSqr <= 6084.0); // 78^2
 			if (tankNear || pointBlankSlap || g_bCombatFlankingRiot[bot] || g_bCombatKitingTank[bot])
 			{
 				Formation_ReleaseFollow(bot, true);
@@ -2227,7 +2275,7 @@ Action Formation_Timer_Update(Handle timer)
 			g_fFormPulseEnd[bot]  = now + 1.2;
 			L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, slotPos);
 		}
-		else if (g_bFormOverwatch && now >= g_fFormRecentCombat[bot] && !BotAI_HasLivingCommonWithin(botPos, 360000.0))
+		else if (g_bFormOverwatch && now >= g_fFormRecentCombat[bot] && nearestCiSqr > 360000.0)
 		{
 			g_bFormCanOverwatch[bot] = true;
 		}
@@ -2243,14 +2291,18 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 	bool changed = false;
 	float now = GetGameTime();
 
-	// Track humans climbing ladders in real time too (zero timer lag for baked BSP manhole ladders!)
+	// Track humans climbing ladders in real time (throttled to 0.20s so we never scan 96 ladders every tick!)
 	if (g_bFormLadderQueue && BotAI_IsAliveHuman(client) && GetEntityMoveType(client) == MOVETYPE_LADDER)
 	{
-		float hPos[3];
-		GetClientAbsOrigin(client, hPos);
-		g_fHumanLastLadderPos[client]  = hPos;
-		g_fHumanLastLadderTime[client] = now;
-		Formation_RecordObservedLadder(hPos, now);
+		if (now >= g_fLadderNextRecord[client])
+		{
+			g_fLadderNextRecord[client] = now + 0.20;
+			float hPos[3];
+			GetClientAbsOrigin(client, hPos);
+			g_fHumanLastLadderPos[client]  = hPos;
+			g_fHumanLastLadderTime[client] = now;
+			Formation_RecordObservedLadder(hPos, now);
+		}
 		return false;
 	}
 
@@ -2268,7 +2320,11 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 			g_bWasOnLadder[client]      = true;
 			g_fBotLastLadderPos[client] = bPos;
 			g_bLadderClearing[client]   = false;
-			Formation_RecordObservedLadder(bPos, now);
+			if (now >= g_fLadderNextRecord[client])
+			{
+				g_fLadderNextRecord[client] = now + 0.20;
+				Formation_RecordObservedLadder(bPos, now);
+			}
 
 			// Never allow accidental jump detach while on a ladder
 			if ((buttons & IN_JUMP) != 0)
@@ -2278,7 +2334,7 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 			}
 
 			// Mid-ladder & top-exit collision guard:
-			// Check BOTH climbers on the ladder AND any survivor standing right on top of the ladder exit!
+			// Check ALL survivors without breaking early on a human so any blocking bots at the rim ALSO get flagged to clear!
 			bool blocked = false;
 			bool blockedByHumanOnly = true;
 			float oPos[3];
@@ -2300,22 +2356,22 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 					{
 						blocked = true;
 						if (IsFakeClient(other)) blockedByHumanOnly = false;
-						break;
 					}
 				}
 				else if (omt != MOVETYPE_LADDER && climbingUp && dXY <= 54.0 && dz > 8.0 && dz < 112.0)
 				{
 					// Someone is standing right on top of the manhole/ladder exit!
+					// Defer expensive 20-ray NavArea goal calculation to the 0.25s timer (zero RunCmd frame spikes!)
 					if (IsFakeClient(other))
 					{
 						blockedByHumanOnly = false;
 						if (!g_bLadderClearing[other])
 						{
-							Formation_TriggerLadderClear(other, bPos, now);
+							g_bLadderNeedClear[other]    = true;
+							g_fLadderNeedClearPos[other] = bPos;
 						}
 					}
 					blocked = true;
-					break;
 				}
 			}
 
@@ -2340,13 +2396,14 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 		{
 			g_fLadderPauseStart[client] = 0.0;
 
-			// Instant zero-latency detection of stepping off a ladder top!
+			// Instant zero-latency detection of stepping off a ladder top (defer 20-ray path search to timer!)
 			if (g_bWasOnLadder[client])
 			{
 				g_bWasOnLadder[client] = false;
 				if (bPos[2] >= g_fBotLastLadderPos[client][2] - 28.0)
 				{
-					Formation_TriggerLadderClear(client, g_fBotLastLadderPos[client], now);
+					g_bLadderNeedClear[client]    = true;
+					g_fLadderNeedClearPos[client] = g_fBotLastLadderPos[client];
 				}
 			}
 
@@ -2472,7 +2529,7 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 
 	if (g_bFormStrafeSlot[client])
 	{
-		if (g_bCombatFlankingRiot[client] || BotAI_IsHigherPriorityThanFormation(client) || !BotAI_IsAliveBot(client))
+		if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || BotAI_IsHigherPriorityThanFormation(client) || !BotAI_IsAliveBot(client))
 		{
 			g_bFormStrafeSlot[client] = false;
 		}
@@ -2549,7 +2606,9 @@ bool Formation_SaveModeToCfg(int mode)
 	while (!fIn.EndOfFile() && fIn.ReadLine(line, sizeof(line)))
 	{
 		TrimString(line);
-		if (StrContains(line, "l4d2_bot_ai_formation_mode", false) == 0)
+		// Exact token-boundary match so future same-prefix ConVars (e.g. l4d2_bot_ai_formation_mode_*) are never overwritten!
+		if (strncmp(line, "l4d2_bot_ai_formation_mode", 26, false) == 0
+			&& (line[26] == '\0' || line[26] == ' ' || line[26] == '\t'))
 		{
 			FormatEx(line, sizeof(line), "l4d2_bot_ai_formation_mode \"%d\"", mode);
 			replaced = true;
@@ -2585,6 +2644,10 @@ bool Formation_SaveModeToCfg(int mode)
 Action Formation_Cmd_Buddy(int client, int args)
 {
 	if (client <= 0 || !IsClientInGame(client)) return Plugin_Handled;
+
+	float now = GetGameTime();
+	if (now < g_fFormCmdCD[client]) return Plugin_Handled;
+	g_fFormCmdCD[client] = now + 2.0;
 
 	Formation_Rebalance();
 
@@ -2640,10 +2703,20 @@ Action Formation_Cmd_Switch(int client, int args)
 		return Plugin_Handled;
 	}
 
+	float now = GetGameTime();
+	if (now < g_fFormCmdCD[client]) return Plugin_Handled;
+	g_fFormCmdCD[client] = now + 2.5;
+
 	char arg[16];
 	GetCmdArg(1, arg, sizeof(arg));
-	int newMode = StringToInt(arg);
-	if (newMode < 0 || newMode > 2)
+	TrimString(arg);
+
+	int newMode = -1;
+	if (strcmp(arg, "0") == 0)      newMode = 0;
+	else if (strcmp(arg, "1") == 0) newMode = 1;
+	else if (strcmp(arg, "2") == 0) newMode = 2;
+
+	if (newMode < 0)
 	{
 		PrintToChat(client, "\x04[阵型] \x01请输入 0、1 或 2。");
 		return Plugin_Handled;
@@ -2652,7 +2725,9 @@ Action Formation_Cmd_Switch(int client, int args)
 	g_bFormUserPinned = true;
 	g_iFormUserMode   = newMode;
 	g_hFormMode.IntValue = newMode;
-	bool saved = Formation_SaveModeToCfg(newMode);
+
+	bool canSaveCfg = (!g_bFormSaveAdminOnly || CheckCommandAccess(client, "sm_cvar", ADMFLAG_CONVARS, true));
+	bool saved = canSaveCfg ? Formation_SaveModeToCfg(newMode) : false;
 
 	char newName[48];
 	Formation_GetModeName(newMode, newName);
@@ -2666,6 +2741,10 @@ Action Formation_Cmd_Switch(int client, int args)
 Action Formation_Cmd_Follow(int client, int args)
 {
 	if (!BotAI_IsAliveHuman(client)) return Plugin_Handled;
+
+	float now = GetGameTime();
+	if (now < g_fFormCmdCD[client]) return Plugin_Handled;
+	g_fFormCmdCD[client] = now + 2.0;
 
 	Formation_Rebalance();
 

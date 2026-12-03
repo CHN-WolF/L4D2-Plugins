@@ -66,7 +66,6 @@ void Hazard_Init()
 		PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);
 		PrepSDKCall_AddParameter(SDKType_CBaseEntity, SDKPass_Pointer, VDECODE_FLAG_ALLOWNULL);
 		PrepSDKCall_AddParameter(SDKType_Bool, SDKPass_Plain);
-		PrepSDKCall_SetReturnInfo(SDKType_Bool, SDKPass_Plain);
 		g_hHazMarkNavBlocked = EndPrepSDKCall();
 	}
 
@@ -94,9 +93,24 @@ void Hazard_Init()
 	delete gd;
 }
 
+void Hazard_Shutdown()
+{
+	if (g_hHazDetourInferno != null)
+	{
+		g_hHazDetourInferno.Disable(Hook_Post, Hazard_DTR_OnInfernoTouchNavArea);
+		delete g_hHazDetourInferno;
+	}
+	delete g_hHazMarkNavBlocked;
+	g_bHazGamedataReady = false;
+}
+
 void Hazard_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Hazard_RefreshCvars();
+	if (!g_bHazEnable || !g_bHazEscape)
+	{
+		Hazard_ResetAll(true);
+	}
 }
 
 void Hazard_RefreshCvars()
@@ -251,9 +265,24 @@ Action Hazard_Timer_CheckDone(Handle timer, int userid)
 	GetClientAbsOrigin(client, botPos);
 	Address curArea = L4D_GetLastKnownArea(client);
 
+	float now = GetGameTime();
+	float elapsed = now - (g_fHazEscapeEnd[client] - g_fHazMaxTime);
 	bool arrived  = (GetVectorDistance(botPos, g_fHazEscapeTarget[client], true) <= 3136.0);
-	bool timedOut = (GetGameTime() >= g_fHazEscapeEnd[client]);
-	bool safeNow  = (curArea != Address_Null && !Hazard_IsNavAreaDamaging(curArea) && (GetGameTime() >= (g_fHazEscapeEnd[client] - g_fHazMaxTime + 0.45)));
+	bool timedOut = (now >= g_fHazEscapeEnd[client]);
+
+	// Only trust Hazard_IsNavAreaDamaging() when gamedata is loaded; otherwise verify physical clearance from active fire/spit!
+	bool safeNow = false;
+	if (elapsed >= 0.45)
+	{
+		if (g_bHazGamedataReady)
+		{
+			safeNow = (curArea != Address_Null && !Hazard_IsNavAreaDamaging(curArea));
+		}
+		else if (elapsed >= 0.60)
+		{
+			safeNow = !SafeRevive_IsHazardNear(botPos, 19600.0); // > 140u from active fire/spit origin
+		}
+	}
 
 	if (arrived || timedOut || safeNow)
 	{
@@ -283,83 +312,113 @@ bool Hazard_FindSafeEscapePos(int client, int inflictor, float outPos[3])
 	{
 		startArea = L4D_GetNearestNavArea(botPos, 300.0, false, false, false, TEAM_SURVIVOR);
 	}
-	if (startArea == Address_Null) return false;
-
-	ArrayList queueArea  = new ArrayList();
-	ArrayList queueDepth = new ArrayList();
-	ArrayList visited    = new ArrayList();
-	ArrayList adjList    = new ArrayList();
-
-	queueArea.Push(startArea);
-	queueDepth.Push(0);
-	visited.Push(startArea);
 
 	bool found = false;
 	float bestScore = 999999.0;
 	float bestPos[3];
 
-	int head = 0;
-	const int MAX_VISITED = 48;
-	const int MAX_DEPTH   = 3;
-
-	while (head < queueArea.Length)
+	if (startArea != Address_Null)
 	{
-		Address curArea = queueArea.Get(head);
-		int depth = queueDepth.Get(head);
-		head++;
+		ArrayList queueArea  = new ArrayList();
+		ArrayList queueDepth = new ArrayList();
+		ArrayList visited    = new ArrayList();
+		ArrayList adjList    = new ArrayList();
 
-		if (depth > 0 && !L4D_NavArea_IsBlocked(curArea, TEAM_SURVIVOR, false) && !Hazard_IsNavAreaDamaging(curArea))
+		queueArea.Push(startArea);
+		queueDepth.Push(0);
+		visited.Push(startArea);
+
+		int head = 0;
+		const int MAX_VISITED = 56;
+		const int MAX_DEPTH   = 4;
+
+		while (head < queueArea.Length)
 		{
-			float areaPos[3];
-			L4D_GetNavAreaCenter(curArea, areaPos);
+			Address curArea = queueArea.Get(head);
+			int depth = queueDepth.Get(head);
+			head++;
 
-			if (FloatAbs(areaPos[2] - botPos[2]) <= 96.0)
+			if (depth > 0 && !L4D_NavArea_IsBlocked(curArea, TEAM_SURVIVOR, false) && !Hazard_IsNavAreaDamaging(curArea))
 			{
-				float distBot = GetVectorDistance(botPos, areaPos);
-				float distHazard = hasHazardPos ? GetVectorDistance(hazardPos, areaPos) : distBot;
+				float areaPos[3];
+				L4D_GetNavAreaCenter(curArea, areaPos);
 
-				if (distBot >= 88.0 && distHazard >= 120.0)
+				if (FloatAbs(areaPos[2] - botPos[2]) <= 96.0)
 				{
-					float score = distBot - (distHazard * 0.45);
-					if (score < bestScore)
+					float distBot = GetVectorDistance(botPos, areaPos);
+					float distHazard = hasHazardPos ? GetVectorDistance(hazardPos, areaPos) : distBot;
+
+					if (distBot >= 88.0 && distHazard >= 135.0 && !SafeRevive_IsHazardNear(areaPos, 16900.0))
 					{
-						bestScore = score;
-						bestPos = areaPos;
-						found = true;
+						float score = distBot - (distHazard * 0.45);
+						if (score < bestScore)
+						{
+							bestScore = score;
+							bestPos = areaPos;
+							found = true;
+						}
 					}
 				}
 			}
-		}
 
-		if (depth >= MAX_DEPTH || visited.Length >= MAX_VISITED) continue;
+			if (depth >= MAX_DEPTH || visited.Length >= MAX_VISITED) continue;
 
-		for (int dir = 0; dir < 4; dir++)
-		{
-			adjList.Clear();
-			L4D_NavArea_GetAdjacentAreas(curArea, dir, adjList);
-
-			int count = adjList.Length;
-			for (int k = 0; k < count; k++)
+			// Allow BFS traversal THROUGH blocked/damaging areas so a bot surrounded by fire-blocked tiles can still find the safe perimeter!
+			for (int dir = 0; dir < 4; dir++)
 			{
-				Address nextArea = adjList.Get(k);
-				if (nextArea == Address_Null || visited.FindValue(nextArea) != -1) continue;
-				if (L4D_NavArea_IsBlocked(nextArea, TEAM_SURVIVOR, false)) continue;
+				adjList.Clear();
+				L4D_NavArea_GetAdjacentAreas(curArea, dir, adjList);
 
-				visited.Push(nextArea);
-				queueArea.Push(nextArea);
-				queueDepth.Push(depth + 1);
+				int count = adjList.Length;
+				for (int k = 0; k < count; k++)
+				{
+					Address nextArea = adjList.Get(k);
+					if (nextArea == Address_Null || visited.FindValue(nextArea) != -1) continue;
+
+					float nextCenter[3];
+					L4D_GetNavAreaCenter(nextArea, nextCenter);
+					if (FloatAbs(nextCenter[2] - botPos[2]) > 112.0) continue;
+
+					visited.Push(nextArea);
+					queueArea.Push(nextArea);
+					queueDepth.Push(depth + 1);
+
+					if (visited.Length >= MAX_VISITED) break;
+				}
 
 				if (visited.Length >= MAX_VISITED) break;
 			}
-
-			if (visited.Length >= MAX_VISITED) break;
 		}
+
+		delete queueArea;
+		delete queueDepth;
+		delete visited;
+		delete adjList;
 	}
 
-	delete queueArea;
-	delete queueDepth;
-	delete visited;
-	delete adjList;
+	// Physical ray fallback if BFS failed (e.g. missing/blocked navmesh corner): pick best walkable spot away from hazard
+	if (!found)
+	{
+		float baseYaw = hasHazardPos
+			? RadToDeg(ArcTangent2(botPos[1] - hazardPos[1], botPos[0] - hazardPos[0]))
+			: 0.0;
+		static const float offsets[8] = { 0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0 };
+		for (int a = 0; a < 8; a++)
+		{
+			float rad = DegToRad(BotAI_NormalizeAngle(baseYaw + offsets[a]));
+			float cand[3];
+			cand[0] = botPos[0] + Cosine(rad) * 155.0;
+			cand[1] = botPos[1] + Sine(rad) * 155.0;
+			cand[2] = botPos[2];
+
+			if (!BotAI_HasWalkableDirectPath(client, botPos, cand)) continue;
+			if (SafeRevive_IsHazardNear(cand, 16900.0)) continue;
+
+			bestPos = cand;
+			found   = true;
+			break;
+		}
+	}
 
 	if (found)
 	{

@@ -1,5 +1,5 @@
 // ====================================================================================================
-// Module 9: Tactical Horde Defense (Room/Wall-Corner Hold + Open-Ground Formation) & Predictive Grenades
+// Module 10: Tactical Horde Defense (Room/Wall-Corner Hold + Open-Ground Formation) & Predictive Grenades
 // ====================================================================================================
 
 #define GREN_NONE 0
@@ -72,6 +72,14 @@ void Horde_Init()
 void Horde_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Horde_RefreshCvars();
+	if (!g_bHordeDefEnable && !g_bHordeGrenadeEnable)
+	{
+		Horde_ResetAll(true);
+	}
+	else if (!g_bHordeDefEnable)
+	{
+		Horde_ClearAllHolds(true);
+	}
 }
 
 void Horde_RefreshCvars()
@@ -221,6 +229,11 @@ bool Horde_HasActiveDistractionGrenade()
 	return false;
 }
 
+bool Horde_HasMolotovInFlight()
+{
+	return (FindEntityByClassname(-1, "molotov_projectile") != -1);
+}
+
 bool Horde_HasActiveFireNear(const float pos[3], float radius)
 {
 	float limSqr = radius * radius;
@@ -231,13 +244,17 @@ bool Horde_HasActiveFireNear(const float pos[3], float radius)
 		if (IsValidEntity(ent) && HasEntProp(ent, Prop_Send, "m_vecOrigin"))
 		{
 			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", fPos);
-			if (GetVectorDistance(pos, fPos, true) <= limSqr) return true;
+			if (FloatAbs(fPos[2] - pos[2]) <= 128.0 && GetVectorDistance(pos, fPos, true) <= limSqr) return true;
 		}
 	}
-	ent = -1;
-	while ((ent = FindEntityByClassname(ent, "molotov_projectile")) != -1)
+	return false;
+}
+
+bool Horde_HasCollectedCommonWithin(const float pos[3], float rangeSqr, const float ciPos[HORDE_MAX_CI][3], int ciCount)
+{
+	for (int c = 0; c < ciCount; c++)
 	{
-		if (IsValidEntity(ent)) return true; // Another molotov already in flight!
+		if (GetVectorDistance(pos, ciPos[c], true) <= rangeSqr) return true;
 	}
 	return false;
 }
@@ -311,7 +328,7 @@ bool Horde_ComputeSafeThrowAngles(int bot, const float botEye[3], const float ta
 		delete tr2;
 		if (hit2) continue;
 
-		// Also verify immediate 70u throw launch path isn't blocked by a close prop/pillar/teammate's back!
+		// Also verify immediate 80u throw launch path isn't blocked by a close prop/pillar/teammate's back!
 		float testAng[3], fwd[3], nearPt[3];
 		testAng[0] = baseAng[0] - lift;
 		if (testAng[0] < -48.0) testAng[0] = -48.0;
@@ -320,11 +337,11 @@ bool Horde_ComputeSafeThrowAngles(int bot, const float botEye[3], const float ta
 		testAng[2] = 0.0;
 
 		GetAngleVectors(testAng, fwd, NULL_VECTOR, NULL_VECTOR);
-		nearPt[0] = botEye[0] + fwd[0] * 72.0;
-		nearPt[1] = botEye[1] + fwd[1] * 72.0;
-		nearPt[2] = botEye[2] + fwd[2] * 72.0;
+		nearPt[0] = botEye[0] + fwd[0] * 80.0;
+		nearPt[1] = botEye[1] + fwd[1] * 80.0;
+		nearPt[2] = botEye[2] + fwd[2] * 80.0;
 
-		Handle trNear = TR_TraceRayFilterEx(botEye, nearPt, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+		Handle trNear = TR_TraceRayFilterEx(botEye, nearPt, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, bot);
 		bool hitNear = TR_DidHit(trNear);
 		delete trNear;
 		if (hitNear) continue;
@@ -336,77 +353,122 @@ bool Horde_ComputeSafeThrowAngles(int bot, const float botEye[3], const float ta
 	return false;
 }
 
-// Predicts where the horde is spawning / pouring in from so grenades burn the choke or lure the entire stream!
-bool Horde_PredictThrowTarget(int bot, const float botPos[3], const float botEye[3], int grenType,
-	const float ciPos[HORDE_MAX_CI][3], const float ciVel[HORDE_MAX_CI][3], const bool ciRush[HORDE_MAX_CI], int ciCount,
-	int trappedClient, int pendingMob, float outTargetPos[3], float outThrowAng[3])
+#define HORDE_MAX_CLUSTERS 4
+
+// Pre-computes up to 4 distinct densest incoming horde clusters ONCE per tick (avoids repeating O(N^2) per bot!)
+int Horde_BuildClusters(const float ciPos[HORDE_MAX_CI][3], const float ciVel[HORDE_MAX_CI][3], const bool ciRush[HORDE_MAX_CI], int ciCount,
+	int trappedClient, int pendingMob,
+	float outCenter[HORDE_MAX_CLUSTERS][3], float outVel[HORDE_MAX_CLUSTERS][3], int outSize[HORDE_MAX_CLUSTERS])
 {
 	int minCluster = (trappedClient > 0 || pendingMob >= 10) ? 3 : 4;
+	int foundCount = 0;
+
+	bool used[HORDE_MAX_CI];
+	for (int i = 0; i < ciCount; i++) used[i] = false;
+
+	for (int pass = 0; pass < HORDE_MAX_CLUSTERS; pass++)
+	{
+		int bestCnt = minCluster - 1;
+		float bestCenter[3], bestVel[3];
+		int bestSeed = -1;
+
+		for (int i = 0; i < ciCount; i++)
+		{
+			if (used[i] || (!ciRush[i] && trappedClient <= 0)) continue;
+
+			int clusterCnt = 0;
+			float sumPos[3] = { 0.0, 0.0, 0.0 };
+			float sumVel[3] = { 0.0, 0.0, 0.0 };
+
+			for (int j = 0; j < ciCount; j++)
+			{
+				if (used[j] || (!ciRush[j] && trappedClient <= 0)) continue;
+				if (GetVectorDistance(ciPos[i], ciPos[j], true) <= 48400.0) // 220^2
+				{
+					clusterCnt++;
+					sumPos[0] += ciPos[j][0];
+					sumPos[1] += ciPos[j][1];
+					sumPos[2] += ciPos[j][2];
+					sumVel[0] += ciVel[j][0];
+					sumVel[1] += ciVel[j][1];
+				}
+			}
+
+			if (clusterCnt > bestCnt)
+			{
+				bestCnt  = clusterCnt;
+				bestSeed = i;
+				float inv = 1.0 / float(clusterCnt);
+				bestCenter[0] = sumPos[0] * inv;
+				bestCenter[1] = sumPos[1] * inv;
+				bestCenter[2] = sumPos[2] * inv;
+				bestVel[0]    = sumVel[0] * inv;
+				bestVel[1]    = sumVel[1] * inv;
+				bestVel[2]    = 0.0;
+			}
+		}
+
+		if (bestSeed == -1) break;
+
+		outCenter[foundCount] = bestCenter;
+		outVel[foundCount]    = bestVel;
+		outSize[foundCount]   = bestCnt;
+		foundCount++;
+
+		// Mark commons belonging to this cluster so subsequent passes find distinct secondary clusters
+		for (int j = 0; j < ciCount; j++)
+		{
+			if (!used[j] && GetVectorDistance(bestCenter, ciPos[j], true) <= 48400.0)
+			{
+				used[j] = true;
+			}
+		}
+	}
+
+	return foundCount;
+}
+
+// Predicts where the horde is spawning / pouring in from so grenades burn the choke or lure the entire stream!
+bool Horde_PredictThrowTarget(int bot, const float botPos[3], const float botEye[3], int grenType,
+	const float clCenter[HORDE_MAX_CLUSTERS][3], const float clVel[HORDE_MAX_CLUSTERS][3], const int clSize[HORDE_MAX_CLUSTERS], int clCount,
+	int trappedClient, float outTargetPos[3], float outThrowAng[3])
+{
+	if (clCount <= 0) return false;
+	if (grenType == GREN_MOLO && Horde_HasMolotovInFlight()) return false;
+
 	float trappedPos[3];
 	if (trappedClient > 0) GetClientAbsOrigin(trappedClient, trappedPos);
 
 	int bestIdx = -1;
 	float bestScore = -999999.0;
-	float bestCenter[3], bestVel[3];
 
-	for (int i = 0; i < ciCount; i++)
+	for (int k = 0; k < clCount; k++)
 	{
-		if (!ciRush[i] && trappedClient <= 0) continue;
-
-		float dBot = GetVectorDistance(botPos, ciPos[i]);
+		float dBot = GetVectorDistance(botPos, clCenter[k]);
 		if (dBot < 160.0 || dBot > 980.0) continue;
 
-		// Count neighbors within 220u to locate the densest incoming horde stream!
-		int clusterCnt = 0;
-		float sumPos[3] = { 0.0, 0.0, 0.0 };
-		float sumVel[3] = { 0.0, 0.0, 0.0 };
-
-		for (int j = 0; j < ciCount; j++)
-		{
-			if (!ciRush[j] && trappedClient <= 0) continue;
-			if (GetVectorDistance(ciPos[i], ciPos[j], true) <= 48400.0) // 220^2
-			{
-				clusterCnt++;
-				sumPos[0] += ciPos[j][0];
-				sumPos[1] += ciPos[j][1];
-				sumPos[2] += ciPos[j][2];
-				sumVel[0] += ciVel[j][0];
-				sumVel[1] += ciVel[j][1];
-			}
-		}
-
-		if (clusterCnt < minCluster) continue;
-
-		float cPos[3], cVel[3];
-		float inv = 1.0 / float(clusterCnt);
-		cPos[0] = sumPos[0] * inv;
-		cPos[1] = sumPos[1] * inv;
-		cPos[2] = sumPos[2] * inv;
-		cVel[0] = sumVel[0] * inv;
-		cVel[1] = sumVel[1] * inv;
-		cVel[2] = 0.0;
-
-		// Sweet-spot scoring: dense incoming horde stream 280u~720u away (or swarming trapped teammate)
-		float score = float(clusterCnt) * 140.0;
+		float score = float(clSize[k]) * 140.0;
 		if (dBot >= 260.0 && dBot <= 720.0) score += 220.0;
 		else score -= FloatAbs(dBot - 480.0) * 0.45;
 
 		if (trappedClient > 0)
 		{
-			float dTrap = GetVectorDistance(cPos, trappedPos);
+			float dTrap = GetVectorDistance(clCenter[k], trappedPos);
 			if (dTrap <= 360.0) score += (360.0 - dTrap) * 0.9;
 		}
 
 		if (score > bestScore)
 		{
-			bestScore  = score;
-			bestIdx    = i;
-			bestCenter = cPos;
-			bestVel    = cVel;
+			bestScore = score;
+			bestIdx   = k;
 		}
 	}
 
 	if (bestIdx == -1) return false;
+
+	float bestCenter[3], bestVel[3];
+	bestCenter = clCenter[bestIdx];
+	bestVel    = clVel[bestIdx];
 
 	float aimPos[3];
 	aimPos = bestCenter;
@@ -493,13 +555,14 @@ bool Horde_PredictThrowTarget(int bot, const float botPos[3], const float botEye
 	return true;
 }
 
-// Actively throws ONE safe parabolic Molotov at a visible, un-ignited Tank!
-void Horde_TryTankMolotov(float now)
+// Actively throws ONE safe parabolic Molotov at a visible, un-ignited Tank (supports multi-Tank finales)!
+void Horde_TryTankMolotov(float now, const float ciPos[HORDE_MAX_CI][3], int ciCount)
 {
 	if (!g_bHordeGrenadeEnable || !g_bHordeSaveMoloTank || now < g_fHordeNextTankMoloTime) return;
+	if (Horde_HasMolotovInFlight()) return;
 
-	int targetTank = 0;
 	float tankPos[3], tankVel[3], tankChest[3];
+	float botPos[3], botEye[3], throwAng[3];
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
@@ -509,90 +572,85 @@ void Horde_TryTankMolotov(float now)
 		if ((GetEntityFlags(i) & FL_ONFIRE) != 0) continue; // Already burning!
 
 		GetClientAbsOrigin(i, tankPos);
-		if (Horde_HasActiveFireNear(tankPos, 200.0)) continue; // Already fire / molotov in flight near Tank!
+		if (Horde_HasActiveFireNear(tankPos, 200.0)) continue; // Already fire near this Tank!
 
-		targetTank = i;
 		GetEntPropVector(i, Prop_Data, "m_vecVelocity", tankVel);
 		tankChest = tankPos;
 		tankChest[2] += 48.0;
-		break;
-	}
 
-	if (targetTank <= 0) return;
-
-	// Predict Tank landing point slightly ahead along its horizontal velocity
-	float leadX = tankVel[0] * 0.35;
-	float leadY = tankVel[1] * 0.35;
-	float leadLen = SquareRoot(leadX * leadX + leadY * leadY);
-	if (leadLen > 110.0)
-	{
-		leadX = (leadX / leadLen) * 110.0;
-		leadY = (leadY / leadLen) * 110.0;
-	}
-
-	float aimPos[3];
-	aimPos[0] = tankPos[0] + leadX;
-	aimPos[1] = tankPos[1] + leadY;
-	aimPos[2] = tankPos[2];
-
-	// Snap aimPos to floor under predicted point
-	float flStart[3], flEnd[3];
-	flStart = aimPos; flStart[2] += 48.0;
-	flEnd   = aimPos; flEnd[2]   -= 140.0;
-	Handle trFloor = TR_TraceRayFilterEx(flStart, flEnd, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, targetTank);
-	if (TR_DidHit(trFloor)) TR_GetEndPosition(aimPos, trFloor);
-	delete trFloor;
-
-	// Never ignite a teammate standing right beside the Tank!
-	if (BotAI_IsAnySurvivorCloseTo(aimPos, 210.0)) return;
-
-	int bestBot = 0;
-	float bestScore = -999999.0;
-	float bestThrowAng[3];
-	float botPos[3], botEye[3], throwAng[3];
-
-	for (int bot = 1; bot <= MaxClients; bot++)
-	{
-		if (!Horde_IsBotFreeToThrow(bot)) continue;
-		if (Horde_GetBotGrenadeType(bot) != GREN_MOLO) continue;
-
-		GetClientAbsOrigin(bot, botPos);
-		GetClientEyePosition(bot, botEye);
-
-		float dist = GetVectorDistance(botPos, aimPos);
-		if (dist < 220.0 || dist > 900.0) continue;
-		if (BotAI_HasLivingCommonWithin(botPos, 7225.0)) continue; // 85u point-blank zombie
-		if (Witch_WouldBlastDisturbCalm(aimPos, 280.0)) continue; // Never ignite a calm Witch!
-		if (!BotAI_HasSightLOS(bot, botEye, tankChest, targetTank)) continue;
-
-		if (!Horde_ComputeSafeThrowAngles(bot, botEye, aimPos, throwAng)) continue;
-
-		float score = 500.0 - FloatAbs(dist - 460.0) * 0.4;
-		if (score > bestScore)
+		// Predict Tank landing point slightly ahead along its horizontal velocity
+		float leadX = tankVel[0] * 0.35;
+		float leadY = tankVel[1] * 0.35;
+		float leadLen = SquareRoot(leadX * leadX + leadY * leadY);
+		if (leadLen > 110.0)
 		{
-			bestScore    = score;
-			bestBot      = bot;
-			bestThrowAng = throwAng;
+			leadX = (leadX / leadLen) * 110.0;
+			leadY = (leadY / leadLen) * 110.0;
 		}
-	}
 
-	if (bestBot > 0)
-	{
-		g_bHordeThrowing[bestBot]      = true;
-		g_fHordeThrowStart[bestBot]    = now;
-		g_iHordeThrowType[bestBot]     = GREN_MOLO;
-		g_fHordeThrowAng[bestBot]      = bestThrowAng;
-		g_bHordeThrowReleased[bestBot] = false;
-		g_fHordeNextTankMoloTime       = now + 6.5;
-		if (g_fHordeNextGrenadeTime < now + 4.0) g_fHordeNextGrenadeTime = now + 4.0;
+		float aimPos[3];
+		aimPos[0] = tankPos[0] + leadX;
+		aimPos[1] = tankPos[1] + leadY;
+		aimPos[2] = tankPos[2];
 
-		g_bHordeBotStrafe[bestBot] = false;
-		if (g_bHordeBotMoving[bestBot])
+		// Snap aimPos to floor under predicted point
+		float flStart[3], flEnd[3];
+		flStart = aimPos; flStart[2] += 48.0;
+		flEnd   = aimPos; flEnd[2]   -= 140.0;
+		Handle trFloor = TR_TraceRayFilterEx(flStart, flEnd, MASK_SOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, i);
+		if (TR_DidHit(trFloor)) TR_GetEndPosition(aimPos, trFloor);
+		delete trFloor;
+
+		// Never ignite a teammate or calm Witch near this Tank -> check next Tank if multi-Tank!
+		if (BotAI_IsAnySurvivorCloseTo(aimPos, 210.0)) continue;
+		if (Witch_WouldBlastDisturbCalm(aimPos, 280.0)) continue;
+
+		int bestBot = 0;
+		float bestScore = -999999.0;
+		float bestThrowAng[3];
+
+		for (int bot = 1; bot <= MaxClients; bot++)
 		{
-			g_bHordeBotMoving[bestBot] = false;
-			L4D2_CommandABot(bestBot, 0, BOT_CMD_RESET);
+			if (!Horde_IsBotFreeToThrow(bot)) continue;
+			if (Horde_GetBotGrenadeType(bot) != GREN_MOLO) continue;
+
+			GetClientAbsOrigin(bot, botPos);
+			GetClientEyePosition(bot, botEye);
+
+			float dist = GetVectorDistance(botPos, aimPos);
+			if (dist < 220.0 || dist > 900.0) continue;
+			if (Horde_HasCollectedCommonWithin(botPos, 7225.0, ciPos, ciCount)) continue; // 85u point-blank zombie
+			if (!BotAI_HasSightLOS(bot, botEye, tankChest, i)) continue;
+			if (!Horde_ComputeSafeThrowAngles(bot, botEye, aimPos, throwAng)) continue;
+
+			float score = 500.0 - FloatAbs(dist - 460.0) * 0.4;
+			if (score > bestScore)
+			{
+				bestScore    = score;
+				bestBot      = bot;
+				bestThrowAng = throwAng;
+			}
 		}
-		FakeClientCommand(bestBot, "use weapon_molotov");
+
+		if (bestBot > 0)
+		{
+			g_bHordeThrowing[bestBot]      = true;
+			g_fHordeThrowStart[bestBot]    = now;
+			g_iHordeThrowType[bestBot]     = GREN_MOLO;
+			g_fHordeThrowAng[bestBot]      = bestThrowAng;
+			g_bHordeThrowReleased[bestBot] = false;
+			g_fHordeNextTankMoloTime       = now + 6.5;
+			if (g_fHordeNextGrenadeTime < now + 4.0) g_fHordeNextGrenadeTime = now + 4.0;
+
+			g_bHordeBotStrafe[bestBot] = false;
+			if (g_bHordeBotMoving[bestBot])
+			{
+				g_bHordeBotMoving[bestBot] = false;
+				L4D2_CommandABot(bestBot, 0, BOT_CMD_RESET);
+			}
+			FakeClientCommand(bestBot, "use weapon_molotov");
+			return;
+		}
 	}
 }
 
@@ -615,6 +673,24 @@ void Horde_TryPredictiveGrenade(float now, const float ciPos[HORDE_MAX_CI][3], c
 		if (!enoughMob) return;
 	}
 
+	// Pre-check whether any free bot even has an eligible grenade before running O(N^2) clustering!
+	bool anyCandidateBot = false;
+	for (int bot = 1; bot <= MaxClients; bot++)
+	{
+		if (!Horde_IsBotFreeToThrow(bot)) continue;
+		int gType = Horde_GetBotGrenadeType(bot);
+		if (gType == GREN_NONE || (gType == GREN_MOLO && reserveMolo)) continue;
+		anyCandidateBot = true;
+		break;
+	}
+	if (!anyCandidateBot) return;
+
+	// Build top-K horde clusters ONCE for all candidate bots!
+	float clCenter[HORDE_MAX_CLUSTERS][3], clVel[HORDE_MAX_CLUSTERS][3];
+	int clSize[HORDE_MAX_CLUSTERS];
+	int clCount = Horde_BuildClusters(ciPos, ciVel, ciRush, ciCount, trappedClient, pendingMob, clCenter, clVel, clSize);
+	if (clCount <= 0) return;
+
 	int bestBot = 0;
 	int bestGrenType = GREN_NONE;
 	float bestBotScore = -999999.0;
@@ -634,9 +710,9 @@ void Horde_TryPredictiveGrenade(float now, const float ciPos[HORDE_MAX_CI][3], c
 		GetClientEyePosition(bot, botEye);
 
 		// Don't switch to grenade if a zombie is literally slapping the bot's face right now
-		if (BotAI_HasLivingCommonWithin(botPos, 8100.0)) continue; // 90^2
+		if (Horde_HasCollectedCommonWithin(botPos, 8100.0, ciPos, ciCount)) continue; // 90^2
 
-		if (!Horde_PredictThrowTarget(bot, botPos, botEye, gType, ciPos, ciVel, ciRush, ciCount, trappedClient, pendingMob, targetPos, throwAng))
+		if (!Horde_PredictThrowTarget(bot, botPos, botEye, gType, clCenter, clVel, clSize, clCount, trappedClient, targetPos, throwAng))
 		{
 			continue;
 		}
@@ -1087,7 +1163,7 @@ void Horde_ComputeBotWallSlot(int leader, const float anchor[3], float watchYaw,
 	outPos = desired;
 }
 
-void Horde_UpdateDefenseHolds(float now)
+void Horde_UpdateDefenseHolds(float now, const float ciPos[HORDE_MAX_CI][3], int ciCount)
 {
 	if (!g_bHordeDefEnable || !g_bHordeActive || !L4D_HasAnySurvivorLeftSafeArea())
 	{
@@ -1261,7 +1337,7 @@ void Horde_UpdateDefenseHolds(float now)
 			// When on a different floor (dz >= 64), push aggressively up the stairs while shooting unless zombie literally slapping face (<72u)!
 			g_bHordeBotStrafe[bot] = false;
 			float pbSqr = (dz >= 64.0) ? 5184.0 : 11025.0; // 72^2 on stairs vs 105^2 on same floor
-			bool pointBlank = BotAI_HasLivingCommonWithin(botPos, pbSqr);
+			bool pointBlank = Horde_HasCollectedCommonWithin(botPos, pbSqr, ciPos, ciCount);
 			if (pointBlank)
 			{
 				if (g_bHordeBotMoving[bot])
@@ -1380,15 +1456,31 @@ Action Horde_Timer_Tick(Handle timer)
 	}
 
 	// 0. Priority Anti-Tank Molotov (ignites visible un-burned Tank immediately, even outside a horde!)
-	Horde_TryTankMolotov(now);
+	Horde_TryTankMolotov(now, ciPos, ciCount);
 
 	// 1. Smart Predictive Grenade Throwing (ONLY during horde or when teammate is trapped; Molotovs reserved if Tank not yet dead!)
 	Horde_TryPredictiveGrenade(now, ciPos, ciVel, ciRush, ciCount, rushCount, pendingMob, anyBiled, trappedClient);
 
 	// 2. Smart Room / Wall-Corner Defense (or Open-Ground Formation fallback!)
-	Horde_UpdateDefenseHolds(now);
+	Horde_UpdateDefenseHolds(now, ciPos, ciCount);
 
 	return Plugin_Continue;
+}
+
+// Helper: swap cleanly back to primary gun (or slot1 secondary if primary is missing)
+void Horde_SwapBackToWeapon(int client)
+{
+	int wpn = GetPlayerWeaponSlot(client, 0);
+	if (wpn <= MaxClients || !IsValidEntity(wpn))
+	{
+		wpn = GetPlayerWeaponSlot(client, 1);
+	}
+	if (wpn > MaxClients && IsValidEntity(wpn))
+	{
+		char wCls[40];
+		GetEntityClassname(wpn, wCls, sizeof(wCls));
+		FakeClientCommand(client, "use %s", wCls);
+	}
 }
 
 // Priority 1.5 in OnPlayerRunCmd: Executes clean 2-stage ballistic grenade throw (pin-pull -> release -> swap primary)
@@ -1409,16 +1501,10 @@ bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
 	bool redraw = (slot2 > MaxClients && IsValidEntity(slot2) && HasEntProp(slot2, Prop_Send, "m_bRedraw") && GetEntProp(slot2, Prop_Send, "m_bRedraw") != 0);
 	if (slot2 <= MaxClients || !IsValidEntity(slot2) || redraw || elapsed >= 1.65)
 	{
-		// Grenade already thrown (or timed out) -> swap cleanly back to primary gun!
+		// Grenade already thrown (or timed out) -> swap cleanly back to primary/secondary weapon!
 		g_bHordeThrowing[client]      = false;
 		g_bHordeThrowReleased[client] = false;
-		int primary = GetPlayerWeaponSlot(client, 0);
-		if (primary > MaxClients && IsValidEntity(primary))
-		{
-			char pCls[40];
-			GetEntityClassname(primary, pCls, sizeof(pCls));
-			FakeClientCommand(client, "use %s", pCls);
-		}
+		Horde_SwapBackToWeapon(client);
 		return false;
 	}
 
@@ -1443,14 +1529,42 @@ bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
 	}
 
 	// Stage 1: Hold IN_ATTACK through deploy animation until pin is actually pulled (m_bPinPulled != 0)
-	// Stage 2: Release IN_ATTACK -> L4D2 immediately throws grenade along our exact ballistic arc!
+	// Stage 2: Verify immediate launch path isn't newly blocked by a teammate's back, then release IN_ATTACK!
 	bool pinPulled = (HasEntProp(slot2, Prop_Send, "m_bPinPulled") && GetEntProp(slot2, Prop_Send, "m_bPinPulled") != 0);
 	if (!g_bHordeThrowReleased[client])
 	{
 		if (pinPulled || elapsed >= 0.85)
 		{
-			g_bHordeThrowReleased[client] = true;
-			buttons &= ~(IN_ATTACK | IN_ATTACK2);
+			float botEye[3], fwd[3], nearPt[3];
+			GetClientEyePosition(client, botEye);
+			GetAngleVectors(g_fHordeThrowAng[client], fwd, NULL_VECTOR, NULL_VECTOR);
+			nearPt[0] = botEye[0] + fwd[0] * 80.0;
+			nearPt[1] = botEye[1] + fwd[1] * 80.0;
+			nearPt[2] = botEye[2] + fwd[2] * 80.0;
+
+			Handle trCheck = TR_TraceRayFilterEx(botEye, nearPt, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, client);
+			bool pathBlocked = TR_DidHit(trCheck);
+			delete trCheck;
+
+			if (pathBlocked && elapsed < 1.45)
+			{
+				// Teammate walked right in front of throw line: keep holding pin briefly until clear (aborts safely on timeout!)
+				buttons |= IN_ATTACK;
+				buttons &= ~IN_ATTACK2;
+			}
+			else if (pathBlocked)
+			{
+				// Still blocked right at timeout -> cancel throw cleanly by swapping back without releasing!
+				g_bHordeThrowing[client]      = false;
+				g_bHordeThrowReleased[client] = false;
+				Horde_SwapBackToWeapon(client);
+				return false;
+			}
+			else
+			{
+				g_bHordeThrowReleased[client] = true;
+				buttons &= ~(IN_ATTACK | IN_ATTACK2);
+			}
 		}
 		else
 		{
@@ -1470,7 +1584,7 @@ bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
 bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float angles[3])
 {
 	if (!g_bHordeDefEnable || !g_bHordeHoldBot[client]) return false;
-	if (g_bCombatFlankingRiot[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]) return false;
+	if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]) return false;
 	if (!BotAI_IsAliveBot(client) || GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 
 	bool changed = false;

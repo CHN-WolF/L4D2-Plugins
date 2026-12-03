@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.0"
+#define SUITE_VERSION  "1.8.1"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -67,6 +67,54 @@ bool g_bItemHintAvailable = false;
 int  g_iRoundTankSpawnedCount = 0;
 int  g_iRoundTankKilledCount  = 0;
 
+// Lightweight per-client hot-path caches (refreshed lazily every 0.10~0.15s to keep OnPlayerRunCmd fast)
+float g_fBotNearestCommonDistSqr[MAXPLAYERS + 1];
+float g_fBotNearestCommonTime[MAXPLAYERS + 1];
+bool  g_bCachedEndSafe[MAXPLAYERS + 1];
+float g_fCachedEndSafeTime[MAXPLAYERS + 1];
+bool  g_bCachedHumanGun[MAXPLAYERS + 1];
+float g_fCachedHumanGunTime[MAXPLAYERS + 1];
+
+stock void BotAI_ClearSharedClientState(int client)
+{
+	if (client <= 0 || client > MaxClients) return;
+	g_bHazardEscaping[client]         = false;
+	g_bTriggerActive[client]          = false;
+	g_bTriggerPressingUse[client]     = false;
+	g_bScavengeActive[client]         = false;
+	g_bFormationRescuing[client]      = false;
+	g_iFormationLeader[client]        = 0;
+	g_iCombatTargetKind[client]       = TGT_NONE;
+	g_bCombatFlankingRiot[client]     = false;
+	g_bCombatKitingTank[client]       = false;
+	g_bPlayerBiled[client]            = false;
+	g_fBotReloadClaimUntil[client]    = 0.0;
+	g_bHordeThrowing[client]          = false;
+	g_bHordeHoldBot[client]           = false;
+	g_fHumanLastFire[client]          = 0.0;
+	g_fHumanLastSneak[client]         = 0.0;
+	g_bLadderWaiting[client]          = false;
+	g_bLadderClearing[client]         = false;
+	g_bEndZoneEntering[client]        = false;
+	g_bReviveGoing[client]            = false;
+	g_bWitchStealth[client]           = false;
+	g_bWitchCrowning[client]          = false;
+	g_bDoorClosingBot[client]         = false;
+	g_fBotNearestCommonDistSqr[client]= 99999999.0;
+	g_fBotNearestCommonTime[client]   = 0.0;
+	g_bCachedEndSafe[client]          = false;
+	g_fCachedEndSafeTime[client]      = 0.0;
+	g_bCachedHumanGun[client]         = false;
+	g_fCachedHumanGunTime[client]     = 0.0;
+}
+
+stock float BotAI_ClampFloat(float val, float minVal, float maxVal)
+{
+	if (val < minVal) return minVal;
+	if (val > maxVal) return maxVal;
+	return val;
+}
+
 stock bool BotAI_IsAliveHuman(int client)
 {
 	return (client > 0 && client <= MaxClients
@@ -124,7 +172,8 @@ stock bool BotAI_HasWorldLOS(int ignoreEnt, const float startPos[3], const float
 	return clear;
 }
 
-public bool BotAI_TraceFilter_WalkBlockers(int entity, int contentsMask, any data)
+// Shared solid obstacle filter: ignores self, players, infected, witch, tank_rock & dropped weapons
+public bool BotAI_TraceFilter_SightBlockers(int entity, int contentsMask, any data)
 {
 	if (entity == data) return false;
 	if (entity == 0) return true;
@@ -149,7 +198,7 @@ stock bool BotAI_TraceWalkStep(int ignoreEnt, const float startPos[3], const flo
 {
 	static const float mins[3] = { -14.0, -14.0, 18.0 };
 	static const float maxs[3] = {  14.0,  14.0, 64.0 };
-	Handle tr = TR_TraceHullFilterEx(startPos, endPos, mins, maxs, MASK_PLAYERSOLID, BotAI_TraceFilter_WalkBlockers, ignoreEnt);
+	Handle tr = TR_TraceHullFilterEx(startPos, endPos, mins, maxs, MASK_PLAYERSOLID, BotAI_TraceFilter_SightBlockers, ignoreEnt);
 	bool hit = TR_DidHit(tr);
 	outFrac = TR_GetFraction(tr);
 	delete tr;
@@ -178,7 +227,7 @@ stock bool BotAI_HasWalkableDirectPath(int ignoreEnt, const float startPos[3], c
 		probeEnd[1]   = probeStart[1];
 		probeEnd[2]   = probeStart[2] - 78.0; // Allow normal stairs/curbs, reject manholes/balcony drops
 
-		Handle trG = TR_TraceRayFilterEx(probeStart, probeEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_WalkBlockers, ignoreEnt);
+		Handle trG = TR_TraceRayFilterEx(probeStart, probeEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, ignoreEnt);
 		bool hasGround = TR_DidHit(trG);
 		delete trG;
 		if (!hasGround)
@@ -210,11 +259,20 @@ stock bool BotAI_IsInEndSafeOrEscape(int client)
 {
 	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || !IsPlayerAlive(client)) return false;
 	if (L4D_IsInLastCheckpoint(client)) return true;
-	if (L4D_IsMissionFinalMap() && (L4D_IsFinaleEscapeInProgress() || BotAI_IsInRescueVehicle(client)))
+	if (L4D_IsMissionFinalMap())
 	{
 		return BotAI_IsInRescueVehicle(client);
 	}
 	return false;
+}
+
+stock bool BotAI_IsInEndSafeOrEscapeCached(int client, float now)
+{
+	if (client <= 0 || client > MaxClients) return false;
+	if (now < g_fCachedEndSafeTime[client]) return g_bCachedEndSafe[client];
+	g_fCachedEndSafeTime[client] = now + 0.15;
+	g_bCachedEndSafe[client]     = BotAI_IsInEndSafeOrEscape(client);
+	return g_bCachedEndSafe[client];
 }
 
 stock bool BotAI_IsPosInEndSafeOrEscape(const float pos[3])
@@ -223,26 +281,6 @@ stock bool BotAI_IsPosInEndSafeOrEscape(const float pos[3])
 	p = pos;
 	if (L4D_IsPositionInLastCheckpoint(p)) return true;
 	return BotAI_IsPosInRescueVehicle(p);
-}
-
-public bool BotAI_TraceFilter_SightBlockers(int entity, int contentsMask, any data)
-{
-	if (entity == data) return false;
-	if (entity == 0) return true;
-	if (entity > 0 && entity <= MaxClients) return false;
-
-	char cls[32];
-	if (GetEntityClassname(entity, cls, sizeof(cls)))
-	{
-		if (strcmp(cls, "infected") == 0
-			|| strcmp(cls, "witch") == 0
-			|| strcmp(cls, "tank_rock") == 0
-			|| strncmp(cls, "weapon_", 7) == 0)
-		{
-			return false;
-		}
-	}
-	return true;
 }
 
 // Strict human line-of-sight check: blocks on world brushes, closed doors, vehicles, solid props, crates & obstacles (NO wallhack/pre-lock!)
@@ -460,15 +498,23 @@ stock bool BotAI_IsAnySurvivorCloseTo(const float pos[3], float distLimit)
 
 stock bool BotAI_IsPinnedAttacker(int si)
 {
-	for (int s = 1; s <= MaxClients; s++)
-	{
-		if (!IsClientInGame(s) || GetClientTeam(s) != TEAM_SURVIVOR || !IsPlayerAlive(s)) continue;
-		if (GetEntPropEnt(s, Prop_Send, "m_pounceAttacker") == si) return true;
-		if (GetEntPropEnt(s, Prop_Send, "m_tongueOwner") == si) return true;
-		if (GetEntPropEnt(s, Prop_Send, "m_jockeyAttacker") == si) return true;
-		if (GetEntPropEnt(s, Prop_Send, "m_carryAttacker") == si) return true;
-		if (GetEntPropEnt(s, Prop_Send, "m_pummelAttacker") == si) return true;
-	}
+	if (si <= 0 || si > MaxClients || !IsClientInGame(si) || !IsPlayerAlive(si)) return false;
+
+	int v = GetEntPropEnt(si, Prop_Send, "m_pounceVictim");
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+
+	v = GetEntPropEnt(si, Prop_Send, "m_tongueVictim");
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+
+	v = GetEntPropEnt(si, Prop_Send, "m_jockeyVictim");
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+
+	v = GetEntPropEnt(si, Prop_Send, "m_carryVictim");
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+
+	v = GetEntPropEnt(si, Prop_Send, "m_pummelVictim");
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+
 	return false;
 }
 
@@ -569,6 +615,15 @@ stock bool BotAI_IsHumanHoldingGun(int human)
 		return (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0);
 	}
 	return false;
+}
+
+stock bool BotAI_IsHumanHoldingGunCached(int human, float now)
+{
+	if (human <= 0 || human > MaxClients) return false;
+	if (now < g_fCachedHumanGunTime[human]) return g_bCachedHumanGun[human];
+	g_fCachedHumanGunTime[human] = now + 0.10;
+	g_bCachedHumanGun[human]     = BotAI_IsHumanHoldingGun(human);
+	return g_bCachedHumanGun[human];
 }
 
 // Projects a world point onto a human player's horizontal aim corridor (returns true if in front & within height band)
@@ -678,12 +733,14 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 {
 	if (!g_bAvoidFireline || !BotAI_IsAliveBot(bot)) return false;
 	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]) return false;
-	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || BotAI_IsInEndSafeOrEscape(bot)) return false;
+	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bFormationRescuing[bot]) return false;
+
+	float now = GetGameTime();
+	if (BotAI_IsInEndSafeOrEscapeCached(bot, now)) return false;
 	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerPinned(bot) || L4D_IsPlayerHangingFromLedge(bot)) return false;
 	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
 	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
 
-	float now = GetGameTime();
 	bool inStartSafe = !L4D_HasAnySurvivorLeftSafeArea();
 
 	float botPos[3], botChest[3];
@@ -715,10 +772,10 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 
 	for (int h = 1; h <= MaxClients; h++)
 	{
-		if (!BotAI_IsHumanHoldingGun(h)) continue;
+		if (!BotAI_IsHumanHoldingGunCached(h, now)) continue;
 
 		bool firingNow = ((now - g_fHumanLastFire[h]) <= 1.25);
-		if ((inStartSafe || BotAI_IsInEndSafeOrEscape(h) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue; // Don't block bots going to revive, stealthing past a Witch, or entering saferoom when human isn't shooting!
+		if ((inStartSafe || BotAI_IsInEndSafeOrEscapeCached(h, now) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue; // Don't block bots going to revive, stealthing past a Witch, or entering saferoom when human isn't shooting!
 
 		float maxDist = firingNow ? 420.0 : 260.0;
 		float corrW   = firingNow ? 46.0  : 38.0;
@@ -778,7 +835,11 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 			}
 
 			// Narrow 1-person doorway/hallway blocked on BOTH sides -> crouch so human can shoot cleanly overhead!
-			if (along >= 32.0 && along <= 260.0 && !BotAI_HasLivingCommonWithin(botPos, 6400.0))
+			// Uses fresh cached nearest-common distance from Combat_Timer_SelectTargets (zero per-tick entity scan!)
+			bool commonTooClose = ((now - g_fBotNearestCommonTime[bot]) <= 0.25)
+				? (g_fBotNearestCommonDistSqr[bot] <= 6400.0)
+				: false;
+			if (along >= 32.0 && along <= 260.0 && !commonTooClose)
 			{
 				vel[0] = 0.0;
 				vel[1] = 0.0;
