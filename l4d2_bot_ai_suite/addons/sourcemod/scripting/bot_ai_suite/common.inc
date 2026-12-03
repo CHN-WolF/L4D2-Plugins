@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.7.2"
+#define SUITE_VERSION  "1.8.0"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -55,9 +55,13 @@ bool g_bHordeThrowing[MAXPLAYERS + 1];
 bool g_bHordeHoldBot[MAXPLAYERS + 1];
 bool g_bAvoidFireline = true;
 float g_fHumanLastFire[MAXPLAYERS + 1];
+float g_fHumanLastSneak[MAXPLAYERS + 1];
 bool g_bLadderWaiting[MAXPLAYERS + 1];
 bool g_bLadderClearing[MAXPLAYERS + 1];
 bool g_bEndZoneEntering[MAXPLAYERS + 1];
+bool g_bReviveGoing[MAXPLAYERS + 1];
+bool g_bWitchStealth[MAXPLAYERS + 1];
+bool g_bWitchCrowning[MAXPLAYERS + 1];
 bool g_bDoorClosingBot[MAXPLAYERS + 1];
 bool g_bItemHintAvailable = false;
 int  g_iRoundTankSpawnedCount = 0;
@@ -536,12 +540,12 @@ stock float BotAI_GetRiotFrontDot(int riotEnt, const float botPos[3], float outR
 
 stock bool BotAI_IsHigherPriorityThanScavenge(int bot)
 {
-	return (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]);
+	return (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot]);
 }
 
 stock bool BotAI_IsHigherPriorityThanFormation(int bot)
 {
-	return (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bScavengeActive[bot] || g_bHordeHoldBot[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]);
+	return (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bScavengeActive[bot] || g_bHordeHoldBot[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bWitchCrowning[bot]);
 }
 
 // ====================================================================================================
@@ -674,7 +678,7 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 {
 	if (!g_bAvoidFireline || !BotAI_IsAliveBot(bot)) return false;
 	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]) return false;
-	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || BotAI_IsInEndSafeOrEscape(bot)) return false;
+	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || BotAI_IsInEndSafeOrEscape(bot)) return false;
 	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerPinned(bot) || L4D_IsPlayerHangingFromLedge(bot)) return false;
 	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
 	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
@@ -714,7 +718,7 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 		if (!BotAI_IsHumanHoldingGun(h)) continue;
 
 		bool firingNow = ((now - g_fHumanLastFire[h]) <= 1.25);
-		if ((inStartSafe || BotAI_IsInEndSafeOrEscape(h)) && !firingNow) continue; // Don't block bots entering saferoom/rescue vehicle when human is just looking out the door!
+		if ((inStartSafe || BotAI_IsInEndSafeOrEscape(h) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue; // Don't block bots going to revive, stealthing past a Witch, or entering saferoom when human isn't shooting!
 
 		float maxDist = firingNow ? 420.0 : 260.0;
 		float corrW   = firingNow ? 46.0  : 38.0;

@@ -562,6 +562,7 @@ void Horde_TryTankMolotov(float now)
 		float dist = GetVectorDistance(botPos, aimPos);
 		if (dist < 220.0 || dist > 900.0) continue;
 		if (BotAI_HasLivingCommonWithin(botPos, 7225.0)) continue; // 85u point-blank zombie
+		if (Witch_WouldBlastDisturbCalm(aimPos, 280.0)) continue; // Never ignite a calm Witch!
 		if (!BotAI_HasSightLOS(bot, botEye, tankChest, targetTank)) continue;
 
 		if (!Horde_ComputeSafeThrowAngles(bot, botEye, aimPos, throwAng)) continue;
@@ -639,6 +640,7 @@ void Horde_TryPredictiveGrenade(float now, const float ciPos[HORDE_MAX_CI][3], c
 		{
 			continue;
 		}
+		if (Witch_WouldBlastDisturbCalm(targetPos, 260.0)) continue; // Never startle a calm Witch with a grenade!
 
 		float prioScore = 0.0;
 		if (trappedClient > 0 || anyBiled)
@@ -1189,13 +1191,14 @@ void Horde_UpdateDefenseHolds(float now)
 			continue;
 		}
 
-		// Yield to higher-priority emergencies (hazard escape, pin rescue, button hold, grenade throw, door close, ladder queue/clear, end-zone entry, incap/pinned)
+		// Yield to higher-priority emergencies (hazard escape, pin rescue, revive, witch crown, button hold, grenade throw, door close, ladder queue/clear, end-zone entry, incap/pinned)
 		if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot)
 			|| g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot]
 			|| g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]
+			|| g_bReviveGoing[bot] || g_bWitchCrowning[bot]
 			|| GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0)
 		{
-			if ((g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]) && g_bHordeBotMoving[bot])
+			if ((g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot]) && g_bHordeBotMoving[bot])
 			{
 				L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
 			}
@@ -1467,7 +1470,7 @@ bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
 bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float angles[3])
 {
 	if (!g_bHordeDefEnable || !g_bHordeHoldBot[client]) return false;
-	if (g_bCombatFlankingRiot[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client]) return false;
+	if (g_bCombatFlankingRiot[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]) return false;
 	if (!BotAI_IsAliveBot(client) || GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 
 	bool changed = false;

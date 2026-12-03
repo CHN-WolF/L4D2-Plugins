@@ -138,7 +138,7 @@ bool SafeRevive_IsHazardNear(const float pos[3], float rangeSqr)
 		if (IsValidEntity(ent))
 		{
 			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", entPos);
-			if (GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
+			if (FloatAbs(entPos[2] - pos[2]) <= 96.0 && GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
 		}
 	}
 
@@ -148,7 +148,7 @@ bool SafeRevive_IsHazardNear(const float pos[3], float rangeSqr)
 		if (IsValidEntity(ent))
 		{
 			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", entPos);
-			if (GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
+			if (FloatAbs(entPos[2] - pos[2]) <= 96.0 && GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
 		}
 	}
 	return false;
@@ -158,27 +158,60 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 {
 	if (target > 0 && L4D_IsPlayerPinned(target)) return false;
 
-	float actorPos[3], targetPos[3];
+	float actorPos[3], actorEye[3], targetPos[3];
 	GetClientAbsOrigin(actor, actorPos);
+	GetClientEyePosition(actor, actorEye);
 
 	bool hasTarget = (target > 0);
-	if (hasTarget) GetClientAbsOrigin(target, targetPos);
+	bool isLedge   = false;
+	if (hasTarget)
+	{
+		GetClientAbsOrigin(target, targetPos);
+		isLedge = L4D_IsPlayerHangingFromLedge(target);
+	}
 
 	if (g_fRevTankSqr > 0.0 || g_fRevSISqr > 0.0)
 	{
-		float infPos[3];
+		float infPos[3], infEye[3];
 		for (int i = 1; i <= MaxClients; i++)
 		{
 			if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_INFECTED || !IsPlayerAlive(i)) continue;
 			if (GetEntProp(i, Prop_Send, "m_isGhost") != 0) continue;
 
 			int zClass = GetEntProp(i, Prop_Send, "m_zombieClass");
-			float limitSqr = (zClass == ZOMBIE_TANK) ? g_fRevTankSqr : g_fRevSISqr;
+			bool isTank = (zClass == ZOMBIE_TANK);
+			float limitSqr = isTank ? g_fRevTankSqr : g_fRevSISqr;
 			if (limitSqr <= 0.0) continue;
 
+			// Ledge pull-up prevents instant fall death -> tighten non-Tank SI abort radius!
+			if (isLedge)
+			{
+				if (isTank && limitSqr > 202500.0) limitSqr = 202500.0; // 450^2
+				else if (!isTank && limitSqr > 48400.0) limitSqr = 48400.0; // 220^2
+			}
+
 			GetClientAbsOrigin(i, infPos);
-			if (GetVectorDistance(actorPos, infPos, true) <= limitSqr) return true;
-			if (hasTarget && GetVectorDistance(targetPos, infPos, true) <= limitSqr) return true;
+			float dActor  = GetVectorDistance(actorPos, infPos, true);
+			float dTarget = hasTarget ? GetVectorDistance(targetPos, infPos, true) : 999999999.0;
+			if (dActor > limitSqr && dTarget > limitSqr) continue;
+
+			// Filter out SI/Tank on completely different floors (e.g., ground street below a rooftop ledge!) unless visibly in LOS
+			float dzActor  = FloatAbs(infPos[2] - actorPos[2]);
+			float dzTarget = hasTarget ? FloatAbs(infPos[2] - targetPos[2]) : dzActor;
+			bool sameFloor = (dzActor <= (isTank ? 160.0 : 120.0) || dzTarget <= (isTank ? 160.0 : 120.0));
+
+			GetClientEyePosition(i, infEye);
+			bool visible = BotAI_HasSightLOS(actor, actorEye, infEye, i);
+
+			if (isTank)
+			{
+				if (sameFloor || visible) return true;
+			}
+			else
+			{
+				// Never abandon a ledge/revive over an unseen Spitter/Smoker hidden behind a wall or downstairs!
+				if (visible || (sameFloor && (dActor <= 19600.0 || dTarget <= 19600.0))) return true;
+			}
 		}
 	}
 
@@ -193,6 +226,7 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 			if (HasEntProp(witch, Prop_Data, "m_iHealth") && GetEntProp(witch, Prop_Data, "m_iHealth") <= 0) continue;
 
 			GetEntPropVector(witch, Prop_Send, "m_vecOrigin", witchPos);
+			if (FloatAbs(witchPos[2] - actorPos[2]) > 160.0 && (!hasTarget || FloatAbs(witchPos[2] - targetPos[2]) > 160.0)) continue;
 			if (GetVectorDistance(actorPos, witchPos, true) <= g_fRevWitchSqr) return true;
 			if (hasTarget && GetVectorDistance(targetPos, witchPos, true) <= g_fRevWitchSqr) return true;
 		}
@@ -205,6 +239,7 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 
 	if (g_iRevCICount > 0)
 	{
+		float ciLimSqr = (isLedge && g_fRevCISqr > 25600.0) ? 25600.0 : g_fRevCISqr; // 160^2 on ledge pull
 		int count = 0;
 		int ci = -1;
 		float ciPos[3];
@@ -214,8 +249,9 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 			if (GetEntProp(ci, Prop_Data, "m_lifeState") != 0 || GetEntProp(ci, Prop_Data, "m_iHealth") <= 0) continue;
 
 			GetEntPropVector(ci, Prop_Send, "m_vecOrigin", ciPos);
-			if (GetVectorDistance(actorPos, ciPos, true) <= g_fRevCISqr
-				|| (hasTarget && GetVectorDistance(targetPos, ciPos, true) <= g_fRevCISqr))
+			bool nearActor  = (FloatAbs(ciPos[2] - actorPos[2]) <= 96.0 && GetVectorDistance(actorPos, ciPos, true) <= ciLimSqr);
+			bool nearTarget = (hasTarget && FloatAbs(ciPos[2] - targetPos[2]) <= 96.0 && GetVectorDistance(targetPos, ciPos, true) <= ciLimSqr);
+			if (nearActor || nearTarget)
 			{
 				count++;
 				if (count >= g_iRevCICount) return true;

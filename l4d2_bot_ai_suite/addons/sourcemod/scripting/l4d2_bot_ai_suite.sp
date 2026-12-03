@@ -17,6 +17,7 @@
 #include "bot_ai_suite/safe_revive.inc"
 #include "bot_ai_suite/scavenge.inc"
 #include "bot_ai_suite/autotrigger.inc"
+#include "bot_ai_suite/witch.inc"
 #include "bot_ai_suite/formation.inc"
 #include "bot_ai_suite/combat.inc"
 #include "bot_ai_suite/horde_tactics.inc"
@@ -79,6 +80,7 @@ public void OnPluginStart()
 	SafeRevive_Init();
 	Scavenge_Init();
 	Trigger_Init();
+	Witch_Init();
 	Formation_Init();
 	Combat_Init();
 	Horde_Init();
@@ -114,6 +116,7 @@ public void OnPluginStart()
 	Saferoom_StartTimer();
 	Scavenge_StartTimers();
 	Trigger_StartTimers();
+	Witch_StartTimer();
 	Formation_StartTimers();
 	Combat_StartTimer();
 	Horde_StartTimer();
@@ -126,6 +129,7 @@ public void OnPluginEnd()
 	Saferoom_ResetState(true);
 	Scavenge_ResetAll(true);
 	Trigger_ResetAll(true);
+	Witch_ResetAll(true);
 	Formation_ResetAll(true);
 	Combat_ResetAll();
 	Horde_ResetAll(true);
@@ -141,6 +145,8 @@ public void OnMapStart()
 	SafeRevive_ResetAll();
 	Scavenge_OnMapStart();
 	Trigger_OnMapStart();
+	Witch_ResetAll(false);
+	Witch_StartTimer();
 	Formation_ResetAll(false);
 	Formation_CacheLadders();
 	Formation_StartTimers();
@@ -158,6 +164,8 @@ public void OnMapEnd()
 	Scavenge_StopTimers();
 	Trigger_ResetAll(false);
 	Trigger_StopTimers();
+	Witch_ResetAll(false);
+	Witch_StopTimer();
 	Formation_ResetAll(false);
 	Formation_StopTimers();
 	Combat_ResetAll();
@@ -186,6 +194,7 @@ void Suite_RefreshAllCvars()
 	SafeRevive_RefreshCvars();
 	Scavenge_RefreshCvars();
 	Trigger_RefreshCvars();
+	Witch_RefreshCvars();
 	Formation_OnConfigsExecuted();
 	Combat_RefreshCvars();
 	Horde_RefreshCvars();
@@ -198,6 +207,7 @@ void Suite_Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 	Suite_ClearAllBile();
 	Saferoom_OnRoundStart();
 	Scavenge_ResetAll(false);
+	Witch_ResetAll(false);
 	Formation_CacheLadders();
 	Horde_ResetAll(false);
 }
@@ -229,6 +239,7 @@ void Suite_ClearAllBile()
 		g_fBotReloadClaimUntil[i] = 0.0;
 		g_fSuiteRadioCD[i] = 0.0;
 		g_fHumanLastFire[i] = 0.0;
+		g_fHumanLastSneak[i] = 0.0;
 	}
 }
 
@@ -347,6 +358,7 @@ void Suite_Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 	Saferoom_OnRoundEnd();
 	Scavenge_ResetAll(false);
 	Trigger_ResetAll(false);
+	Witch_ResetAll(false);
 	Formation_ResetAll(false);
 	Combat_ResetAll();
 	Horde_ResetAll(false);
@@ -368,6 +380,7 @@ public void OnClientPutInServer(int client)
 	Scavenge_ClearBL(client);
 	Trigger_ClearBot(client, false);
 	Trigger_ClearBL(client);
+	Witch_ClearClient(client);
 	Combat_ClearBot(client);
 	Horde_ClearBot(client, false);
 
@@ -382,9 +395,13 @@ public void OnClientDisconnect(int client)
 		g_fBotReloadClaimUntil[client] = 0.0;
 		g_fSuiteRadioCD[client] = 0.0;
 		g_fHumanLastFire[client] = 0.0;
+		g_fHumanLastSneak[client] = 0.0;
 		g_bLadderWaiting[client] = false;
 		g_bLadderClearing[client] = false;
 		g_bEndZoneEntering[client] = false;
+		g_bReviveGoing[client] = false;
+		g_bWitchStealth[client] = false;
+		g_bWitchCrowning[client] = false;
 	}
 	Hazard_ClearClient(client, false);
 	Saferoom_ClearBot(client, false);
@@ -393,6 +410,7 @@ public void OnClientDisconnect(int client)
 	Scavenge_ClearBL(client);
 	Trigger_ClearBot(client, false);
 	Trigger_ClearBL(client);
+	Witch_ClearClient(client);
 	Formation_OnClientDisconnect(client);
 	Combat_ClearBot(client);
 	Horde_ClearBot(client, false);
@@ -423,10 +441,17 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 {
 	if (client <= 0 || client > MaxClients) return Plugin_Continue;
 
-	// Track active human firing button immediately for zero-latency line-of-fire awareness
-	if ((buttons & IN_ATTACK) != 0 && !IsFakeClient(client) && IsClientInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
+	// Track active human firing & sneaking buttons immediately for zero-latency line-of-fire & Witch stealth awareness
+	if (!IsFakeClient(client) && IsClientInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
 	{
-		g_fHumanLastFire[client] = GetGameTime();
+		if ((buttons & IN_ATTACK) != 0)
+		{
+			g_fHumanLastFire[client] = GetGameTime();
+		}
+		if ((buttons & (IN_DUCK | IN_SPEED)) != 0)
+		{
+			g_fHumanLastSneak[client] = GetGameTime();
+		}
 	}
 
 	// Priority 1: Actively holding +USE on a map button / timed switch / finale radio
@@ -437,6 +462,12 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 
 	// Priority 1.2: Physically looking at and closing a door within arm's reach (non-telekinetic!)
 	if (Saferoom_OnPlayerRunCmd(client, buttons, vel, angles))
+	{
+		return Plugin_Changed;
+	}
+
+	// Priority 1.3: Active point-blank shotgun Witch crowning (holds fire during approach, crouches & blasts point-blank!)
+	if (Witch_OnPlayerRunCmd_Crown(client, buttons, vel, angles))
 	{
 		return Plugin_Changed;
 	}
@@ -463,6 +494,12 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 
 	// Priority 3: Combat-safe formation strafing (open-ground defense) & calm out-of-combat sector overwatch
 	if (Formation_OnPlayerRunCmd(client, buttons, vel, angles))
+	{
+		changed = true;
+	}
+
+	// Priority 3.5: Quiet stealth walk & wide detour around un-startled Witches
+	if (Witch_OnPlayerRunCmd_Stealth(client, buttons, vel, angles))
 	{
 		changed = true;
 	}

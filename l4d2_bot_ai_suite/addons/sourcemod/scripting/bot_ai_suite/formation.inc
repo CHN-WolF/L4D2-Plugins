@@ -113,6 +113,12 @@ float g_fEndZoneNativeUntil[MAXPLAYERS + 1];
 bool  g_bEndDoorYielding[MAXPLAYERS + 1];
 float g_fEndDoorYieldGoal[MAXPLAYERS + 1][3];
 
+// Ledge-hanging & incapacitated teammate rescue coordinator (prevents formation ping-pong!)
+int   g_iReviveAssistTarget[MAXPLAYERS + 1];
+float g_fReviveLastDist[MAXPLAYERS + 1];
+float g_fReviveStallStart[MAXPLAYERS + 1];
+float g_fReviveNudgeUntil[MAXPLAYERS + 1];
+
 Handle g_hFormAssignTimer = null;
 Handle g_hFormUpdateTimer = null;
 Handle g_hFormRescueTimer = null;
@@ -347,6 +353,11 @@ void Formation_ResetAll(bool issueReset)
 		g_fEndZoneProgressTime[i] = 0.0;
 		g_fEndZoneNativeUntil[i]  = 0.0;
 		g_bEndDoorYielding[i]     = false;
+		g_bReviveGoing[i]         = false;
+		g_iReviveAssistTarget[i]  = 0;
+		g_fReviveLastDist[i]      = 0.0;
+		g_fReviveStallStart[i]    = 0.0;
+		g_fReviveNudgeUntil[i]    = 0.0;
 	}
 }
 
@@ -373,6 +384,11 @@ void Formation_OnClientDisconnect(int client)
 	g_fEndZoneProgressTime[client] = 0.0;
 	g_fEndZoneNativeUntil[client]  = 0.0;
 	g_bEndDoorYielding[client]     = false;
+	g_bReviveGoing[client]         = false;
+	g_iReviveAssistTarget[client]  = 0;
+	g_fReviveLastDist[client]      = 0.0;
+	g_fReviveStallStart[client]    = 0.0;
+	g_fReviveNudgeUntil[client]    = 0.0;
 	if (g_iLadderTurnBot == client)
 	{
 		g_iLadderTurnBot     = 0;
@@ -1183,6 +1199,9 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 	// Keep formation slots clear of active ladder exits (prevents clustering around manhole rims!)
 	Formation_PushSlotAwayFromLadders(leader, idealPos, GetGameTime());
 
+	// Keep formation slots clear of calm Witches so bots never park inside a Witch's aggro radius!
+	Witch_PushSlotAwayFromCalm(leader, idealPos);
+
 	// Final solid-obstacle verification so slotPos is NEVER placed outside a train car wall / closed door / fence!
 	float verifyFrac;
 	if (!BotAI_TraceWalkStep(leader, leaderPos, idealPos, verifyFrac))
@@ -1659,6 +1678,145 @@ void Formation_UpdateLadderQueue(float now)
 	}
 }
 
+// Assigns standing bots to pull up ledge-hanging or revive incapacitated teammates WITHOUT formation dragging them back!
+void Formation_UpdateReviveAssist(float now)
+{
+	bool prevGoing[MAXPLAYERS + 1];
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		prevGoing[i]      = g_bReviveGoing[i];
+		g_bReviveGoing[i] = false;
+	}
+
+	// Collect teammates needing help: Pass 0 = hanging from ledge (urgent!), Pass 1 = incapacitated
+	int victims[MAXPLAYERS + 1];
+	int vCount = 0;
+
+	for (int pass = 0; pass < 2; pass++)
+	{
+		for (int s = 1; s <= MaxClients; s++)
+		{
+			if (!IsClientInGame(s) || GetClientTeam(s) != TEAM_SURVIVOR || !IsPlayerAlive(s)) continue;
+			if (L4D_IsPlayerPinned(s)) continue; // Handled by Pin Rescue first
+
+			bool isLedge = L4D_IsPlayerHangingFromLedge(s);
+			bool isIncap = L4D_IsPlayerIncapacitated(s);
+			if (pass == 0 && !isLedge) continue;
+			if (pass == 1 && (!isIncap || isLedge)) continue;
+
+			// If a bot is ALREADY channeling revive on this victim, preserve its yield flag and skip assigning another bot
+			int revOwner = GetEntPropEnt(s, Prop_Send, "m_reviveOwner");
+			if (revOwner > 0 && revOwner <= MaxClients && IsClientInGame(revOwner) && IsPlayerAlive(revOwner))
+			{
+				if (IsFakeClient(revOwner))
+				{
+					g_bReviveGoing[revOwner]        = true;
+					g_iReviveAssistTarget[revOwner] = s;
+				}
+				continue;
+			}
+
+			victims[vCount++] = s;
+		}
+	}
+
+	float vPos[3], bPos[3];
+	for (int idx = 0; idx < vCount; idx++)
+	{
+		int v = victims[idx];
+		GetClientAbsOrigin(v, vPos);
+
+		int bestBot = 0;
+		float bestDist = 1150.0;
+
+		for (int b = 1; b <= MaxClients; b++)
+		{
+			if (!BotAI_IsAliveBot(b) || g_bReviveGoing[b]) continue;
+			if (L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerHangingFromLedge(b) || L4D_IsPlayerPinned(b)) continue;
+			if (g_bHazardEscaping[b] || g_bFormationRescuing[b] || g_bTriggerActive[b] || g_bWitchCrowning[b]) continue;
+			if (SafeRevive_ShouldBlock(b, v)) continue;
+
+			GetClientAbsOrigin(b, bPos);
+			float d = GetVectorDistance(bPos, vPos);
+			// Small stickiness bonus so the same bot keeps finishing the rescue without oscillating
+			float effD = (g_iReviveAssistTarget[b] == v && prevGoing[b]) ? (d - 120.0) : d;
+			if (effD < bestDist)
+			{
+				bestDist = effD;
+				bestBot  = b;
+			}
+		}
+
+		if (bestBot > 0)
+		{
+			g_bReviveGoing[bestBot] = true;
+			bool newlyAssigned = (g_iReviveAssistTarget[bestBot] != v || !prevGoing[bestBot]);
+			g_iReviveAssistTarget[bestBot] = v;
+
+			GetClientAbsOrigin(bestBot, bPos);
+			float realDist = GetVectorDistance(bPos, vPos);
+
+			// Immediately release any formation/strafe hold so native SurvivorReviveFriend walks straight to the victim!
+			g_bFormStrafeSlot[bestBot]   = false;
+			g_bFormCanOverwatch[bestBot] = false;
+
+			if (newlyAssigned)
+			{
+				g_fReviveLastDist[bestBot]   = realDist;
+				g_fReviveStallStart[bestBot] = now;
+				g_fReviveNudgeUntil[bestBot] = 0.0;
+				Formation_ReleaseFollow(bestBot, true);
+			}
+			else if (g_fReviveNudgeUntil[bestBot] > 0.0)
+			{
+				// Brief approach nudge active -> once close enough (<= 115u) or 1.1s elapsed, immediately hand back to native AI to hold +USE!
+				if (realDist <= 115.0 || now >= g_fReviveNudgeUntil[bestBot])
+				{
+					g_fReviveNudgeUntil[bestBot] = 0.0;
+					g_fReviveLastDist[bestBot]   = realDist;
+					g_fReviveStallStart[bestBot] = now;
+					L4D2_CommandABot(bestBot, 0, BOT_CMD_RESET);
+				}
+			}
+			else
+			{
+				// Release formation command if somehow still active
+				if (g_bFormFollowing[bestBot]) Formation_ReleaseFollow(bestBot, true);
+
+				// Anti-hesitation backup: if native AI hasn't moved closer for 3.0s while still > 135u away, nudge closer once!
+				if (realDist <= 135.0 || (g_fReviveLastDist[bestBot] - realDist) >= 24.0)
+				{
+					g_fReviveLastDist[bestBot]   = realDist;
+					g_fReviveStallStart[bestBot] = now;
+				}
+				else if ((now - g_fReviveStallStart[bestBot]) >= 3.0)
+				{
+					g_fReviveNudgeUntil[bestBot] = now + 1.15;
+					g_fReviveLastDist[bestBot]   = realDist;
+					g_fReviveStallStart[bestBot] = now;
+					L4D2_CommandABot(bestBot, 0, BOT_CMD_MOVE, vPos);
+				}
+			}
+		}
+	}
+
+	// Clean up bots that finished reviving
+	for (int b = 1; b <= MaxClients; b++)
+	{
+		if (!g_bReviveGoing[b])
+		{
+			if (g_fReviveNudgeUntil[b] > 0.0 && BotAI_IsAliveBot(b))
+			{
+				L4D2_CommandABot(b, 0, BOT_CMD_RESET);
+			}
+			g_iReviveAssistTarget[b] = 0;
+			g_fReviveLastDist[b]     = 0.0;
+			g_fReviveStallStart[b]   = 0.0;
+			g_fReviveNudgeUntil[b]   = 0.0;
+		}
+	}
+}
+
 Action Formation_Timer_Update(Handle timer)
 {
 	if (!g_bFormEnable)
@@ -1674,8 +1832,9 @@ Action Formation_Timer_Update(Handle timer)
 		if (BotAI_IsAliveHuman(h)) Formation_UpdateHeading(h, now);
 	}
 
-	// Update strict one-by-one ladder queue BEFORE computing formation/elevation movement!
+	// Update strict one-by-one ladder queue & ledge/incap revive yield BEFORE computing formation movement!
 	Formation_UpdateLadderQueue(now);
+	Formation_UpdateReviveAssist(now);
 
 	float botPos[3], leaderPos[3], slotPos[3];
 	char dummySector[28];
@@ -1687,7 +1846,7 @@ Action Formation_Timer_Update(Handle timer)
 		g_bEndZoneEntering[bot]  = false;
 		g_bEndDoorYielding[bot]  = false;
 
-		if (!BotAI_IsAliveBot(bot) || g_bFormationRescuing[bot])
+		if (!BotAI_IsAliveBot(bot) || g_bFormationRescuing[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot])
 		{
 			g_bFormFollowing[bot] = false;
 			g_fFormFarSince[bot]  = 0.0;

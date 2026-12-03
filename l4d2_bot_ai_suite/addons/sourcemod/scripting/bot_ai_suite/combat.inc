@@ -582,7 +582,7 @@ Action Combat_Timer_SelectTargets(Handle timer)
 
 	for (int bot = 1; bot <= MaxClients; bot++)
 	{
-		if (!Combat_IsCapableBot(bot))
+		if (!Combat_IsCapableBot(bot) || g_bWitchCrowning[bot])
 		{
 			g_iCombatTargetKind[bot] = TGT_NONE;
 			g_iCbtTargetRef[bot]     = INVALID_ENT_REFERENCE;
@@ -1424,7 +1424,8 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 
 	if (weaponReady && angError <= fireCone)
 	{
-		if (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, g_fCbtSmoothAng[client], dist, targetEnt))
+		bool calmWitchInLine = (!isMelee && g_iCombatTargetKind[client] != TGT_WITCH && g_iCombatTargetKind[client] != TGT_PIN_SI && Witch_WouldShotDisturbCalm(botEye, aimPos, 60.0));
+		if (!calmWitchInLine && (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, g_fCbtSmoothAng[client], dist, targetEnt)))
 		{
 			if (isFullAuto)
 			{
