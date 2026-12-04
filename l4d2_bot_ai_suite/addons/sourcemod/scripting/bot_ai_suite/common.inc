@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.2"
+#define SUITE_VERSION  "1.8.3"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -58,6 +58,7 @@ float g_fHumanLastFire[MAXPLAYERS + 1];
 float g_fHumanLastSneak[MAXPLAYERS + 1];
 bool g_bLadderWaiting[MAXPLAYERS + 1];
 bool g_bLadderClearing[MAXPLAYERS + 1];
+bool g_bElevClimbing[MAXPLAYERS + 1];
 bool g_bEndZoneEntering[MAXPLAYERS + 1];
 bool g_bReviveGoing[MAXPLAYERS + 1];
 bool g_bWitchStealth[MAXPLAYERS + 1];
@@ -95,6 +96,7 @@ stock void BotAI_ClearSharedClientState(int client)
 	g_fHumanLastSneak[client]         = 0.0;
 	g_bLadderWaiting[client]          = false;
 	g_bLadderClearing[client]         = false;
+	g_bElevClimbing[client]           = false;
 	g_bEndZoneEntering[client]        = false;
 	g_bReviveGoing[client]            = false;
 	g_bWitchStealth[client]           = false;
@@ -727,6 +729,35 @@ stock void BotAI_NudgeSlotOutOfHumanFireLine(int human, float slotPos[3], float 
 	}
 }
 
+// Verifies a short horizontal evasive sidestep has BOTH player-hull clearance (catches low railings/curbs/props)
+// AND solid ground underneath (never shoves a bot sideways off stairs, bridges, or catwalks!).
+stock bool BotAI_IsSafeLateralStep(int bot, const float botPos[3], const float dirXY[2], float stepDist)
+{
+	float dest[3];
+	dest[0] = botPos[0] + dirXY[0] * stepDist;
+	dest[1] = botPos[1] + dirXY[1] * stepDist;
+	dest[2] = botPos[2];
+
+	float frac;
+	if (!BotAI_TraceWalkStep(bot, botPos, dest, frac))
+	{
+		return false;
+	}
+
+	float flStart[3], flEnd[3];
+	flStart[0] = dest[0];
+	flStart[1] = dest[1];
+	flStart[2] = botPos[2] + 24.0;
+	flEnd[0]   = dest[0];
+	flEnd[1]   = dest[1];
+	flEnd[2]   = botPos[2] - 42.0;
+
+	Handle trG = TR_TraceRayFilterEx(flStart, flEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+	bool hasGround = TR_DidHit(trG);
+	delete trG;
+	return hasGround;
+}
+
 // Live OnPlayerRunCmd guard: prevents ANY bot movement (formation, horde hold, scavenge, or native AI)
 // from stepping into / crossing a human player's gun line, and smoothly sidesteps (or crouches in 1-lane hallways)!
 stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3], const float angles[3])
@@ -770,12 +801,20 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 		predPos[1] += (wVy / moveSpd) * stepDist;
 	}
 
+	float hPos[3];
 	for (int h = 1; h <= MaxClients; h++)
 	{
 		if (!BotAI_IsHumanHoldingGunCached(h, now)) continue;
 
 		bool firingNow = ((now - g_fHumanLastFire[h]) <= 1.25);
-		if ((inStartSafe || BotAI_IsInEndSafeOrEscapeCached(h, now) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue; // Don't block bots going to revive, stealthing past a Witch, or entering saferoom when human isn't shooting!
+		if ((inStartSafe || BotAI_IsInEndSafeOrEscapeCached(h, now) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue;
+
+		GetClientAbsOrigin(h, hPos);
+		float dzHuman = FloatAbs(hPos[2] - botPos[2]);
+		bool onStairOrDiffFloor = (g_bElevClimbing[bot] || dzHuman >= 40.0);
+
+		// Never block, crouch-freeze, or shove bots off stairs when human is merely looking down the stairs without actively firing!
+		if (onStairOrDiffFloor && (now - g_fHumanLastFire[h]) > 0.55) continue;
 
 		float maxDist = firingNow ? 420.0 : 260.0;
 		float corrW   = firingNow ? 46.0  : 38.0;
@@ -793,53 +832,46 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 			GetClientEyePosition(h, hEye);
 			if (!BotAI_HasWorldLOS(h, hEye, botChest)) continue;
 
-			// Choose shorter open lateral exit direction (flip if blocked by wall!)
-			float exitSign = (lat >= 0.0) ? 1.0 : -1.0;
-			if (FloatAbs(lat) < 4.0) exitSign = ((bot % 2) == 0) ? 1.0 : -1.0;
-
-			float endA[3], endB[3];
-			endA[0] = botChest[0] + rXY[0] * (exitSign * 48.0);
-			endA[1] = botChest[1] + rXY[1] * (exitSign * 48.0);
-			endA[2] = botChest[2];
-
-			Handle trA = TR_TraceRayFilterEx(botChest, endA, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
-			bool hitA = TR_DidHit(trA);
-			delete trA;
-
-			if (!hitA)
+			// Choose shorter open lateral exit direction — strictly verified with player-hull + solid-ground check
+			// so bots are NEVER shoved into low stair handrails or off bridges/catwalks!
+			if (!onStairOrDiffFloor)
 			{
-				float evVx = rXY[0] * (exitSign * 225.0);
-				float evVy = rXY[1] * (exitSign * 225.0);
-				vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
-				vel[1] = evVx * bRight[0] + evVy * bRight[1];
-				buttons &= ~IN_DUCK;
-				return true;
+				float exitSign = (lat >= 0.0) ? 1.0 : -1.0;
+				if (FloatAbs(lat) < 4.0) exitSign = ((bot % 2) == 0) ? 1.0 : -1.0;
+
+				float dirA[2];
+				dirA[0] = rXY[0] * exitSign;
+				dirA[1] = rXY[1] * exitSign;
+				if (BotAI_IsSafeLateralStep(bot, botPos, dirA, 48.0))
+				{
+					float evVx = dirA[0] * 225.0;
+					float evVy = dirA[1] * 225.0;
+					vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
+					vel[1] = evVx * bRight[0] + evVy * bRight[1];
+					buttons &= ~IN_DUCK;
+					return true;
+				}
+
+				float dirB[2];
+				dirB[0] = -dirA[0];
+				dirB[1] = -dirA[1];
+				if (BotAI_IsSafeLateralStep(bot, botPos, dirB, 48.0))
+				{
+					float evVx = dirB[0] * 225.0;
+					float evVy = dirB[1] * 225.0;
+					vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
+					vel[1] = evVx * bRight[0] + evVy * bRight[1];
+					buttons &= ~IN_DUCK;
+					return true;
+				}
 			}
 
-			endB[0] = botChest[0] - rXY[0] * (exitSign * 48.0);
-			endB[1] = botChest[1] - rXY[1] * (exitSign * 48.0);
-			endB[2] = botChest[2];
-
-			Handle trB = TR_TraceRayFilterEx(botChest, endB, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
-			bool hitB = TR_DidHit(trB);
-			delete trB;
-
-			if (!hitB)
-			{
-				float evVx = -rXY[0] * (exitSign * 225.0);
-				float evVy = -rXY[1] * (exitSign * 225.0);
-				vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
-				vel[1] = evVx * bRight[0] + evVy * bRight[1];
-				buttons &= ~IN_DUCK;
-				return true;
-			}
-
-			// Narrow 1-person doorway/hallway blocked on BOTH sides -> crouch so human can shoot cleanly overhead!
-			// Uses fresh cached nearest-common distance from Combat_Timer_SelectTargets (zero per-tick entity scan!)
+			// Narrow 1-person doorway/stairway/hallway: ONLY crouch to let human shoot overhead while human is ACTUALLY firing!
+			// Never freeze a bot crouched motionless when human isn't shooting!
 			bool commonTooClose = ((now - g_fBotNearestCommonTime[bot]) <= 0.25)
 				? (g_fBotNearestCommonDistSqr[bot] <= 6400.0)
 				: false;
-			if (along >= 32.0 && along <= 260.0 && !commonTooClose)
+			if (firingNow && along >= 32.0 && along <= 260.0 && !commonTooClose)
 			{
 				vel[0] = 0.0;
 				vel[1] = 0.0;
@@ -873,14 +905,24 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 		if (sideRef >= 0.0 && vLat < 0.0) vLat = 0.0;
 		else if (sideRef < 0.0 && vLat > 0.0) vLat = 0.0;
 
-		// If the bot wanted to cross straight across the human's muzzle, route smoothly BEHIND the human's back instead!
-		if (curInFront && along < 240.0 && FloatAbs(vAlong) < 110.0)
+		// If the bot wanted to cross straight across the human's muzzle on flat ground, route smoothly BEHIND the human's back!
+		// Never backpedal a bot down stairs or off a ledge/bridge!
+		if (!onStairOrDiffFloor && curInFront && along < 240.0 && FloatAbs(vAlong) < 110.0)
 		{
-			vAlong = -185.0; // Step behind the human's back to cross safely!
+			float backDir[2];
+			backDir[0] = -pfXY[0];
+			backDir[1] = -pfXY[1];
+			if (BotAI_IsSafeLateralStep(bot, botPos, backDir, 44.0))
+			{
+				vAlong = -185.0; // Step behind the human's back to cross safely!
+			}
 		}
 
 		float safeVx = pfXY[0] * vAlong + prXY[0] * vLat;
 		float safeVy = pfXY[1] * vAlong + prXY[1] * vLat;
+
+		// When human is NOT actively firing, never completely stall a bot in a narrow choke with no alternate lane!
+		if (!firingNow && (safeVx * safeVx + safeVy * safeVy) < 1600.0) continue;
 
 		vel[0] = safeVx * bFwd[0]   + safeVy * bFwd[1];
 		vel[1] = safeVx * bRight[0] + safeVy * bRight[1];

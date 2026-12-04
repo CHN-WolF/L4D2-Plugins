@@ -118,6 +118,12 @@ float g_fEndZoneNativeUntil[MAXPLAYERS + 1];
 bool  g_bEndDoorYielding[MAXPLAYERS + 1];
 float g_fEndDoorYieldGoal[MAXPLAYERS + 1][3];
 
+// Elevation / staircase climb progress & stall-recovery tracking (prevents mid-stairs oscillation & jam!)
+float g_fElevLastPos[MAXPLAYERS + 1][3];
+float g_fElevProgressTime[MAXPLAYERS + 1];
+float g_fElevNativeUntil[MAXPLAYERS + 1];
+float g_fElevGoalPos[MAXPLAYERS + 1][3];
+
 // Ledge-hanging & incapacitated teammate rescue coordinator (prevents formation ping-pong!)
 int   g_iReviveAssistTarget[MAXPLAYERS + 1];
 float g_fReviveLastDist[MAXPLAYERS + 1];
@@ -277,6 +283,15 @@ void Formation_CacheLadders()
 	while ((ent = FindEntityByClassname(ent, "func_simpleladder")) != -1 && g_iLadderCount < MAX_CACHED_LADDERS)
 	{
 		if (!IsValidEntity(ent)) continue;
+
+		// Skip Infected-only Versus climb ladders (m_iTeamNum == 3 / TEAM_INFECTED)!
+		// Survivors can only climb ladders with m_iTeamNum == 0 (all teams) or TEAM_SURVIVOR (2).
+		if (HasEntProp(ent, Prop_Send, "m_iTeamNum"))
+		{
+			int lTeam = GetEntProp(ent, Prop_Send, "m_iTeamNum");
+			if (lTeam != 0 && lTeam != TEAM_SURVIVOR) continue;
+		}
+
 		GetEntPropVector(ent, Prop_Send, "m_vecOrigin", orig);
 		GetEntPropVector(ent, Prop_Send, "m_vecMins", mins);
 		GetEntPropVector(ent, Prop_Send, "m_vecMaxs", maxs);
@@ -349,6 +364,9 @@ void Formation_ClearClient(int client)
 	g_bLadderClearing[client]       = false;
 	g_bLadderNeedClear[client]      = false;
 	g_fLadderNextRecord[client]     = 0.0;
+	g_bElevClimbing[client]         = false;
+	g_fElevProgressTime[client]     = 0.0;
+	g_fElevNativeUntil[client]      = 0.0;
 	g_bEndZoneEntering[client]      = false;
 	g_bWasOnLadder[client]          = false;
 	g_fLadderClearUntil[client]     = 0.0;
@@ -453,7 +471,7 @@ void Formation_OnTakeDamagePost(int victim, float damage)
 	g_bFormCanOverwatch[victim] = false;
 	g_bFormStrafeSlot[victim]   = false;
 
-	if (g_bFormFollowing[victim])
+	if (g_bFormFollowing[victim] && !g_bElevClimbing[victim] && !g_bEndZoneEntering[victim])
 	{
 		Formation_ReleaseFollow(victim, true);
 	}
@@ -473,6 +491,7 @@ void Formation_Event_Death(Event event, const char[] name, bool dontBroadcast)
 		g_fFormSIMarkCDUntil[dead]  = 0.0;
 		g_bLadderWaiting[dead]      = false;
 		g_bLadderClearing[dead]     = false;
+		g_bElevClimbing[dead]       = false;
 		g_bEndZoneEntering[dead]    = false;
 		g_bWasOnLadder[dead]        = false;
 		g_bEndDoorYielding[dead]    = false;
@@ -1227,7 +1246,8 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 	// Keep formation slots clear of calm Witches so bots never park inside a Witch's aggro radius!
 	Witch_PushSlotAwayFromCalm(leader, idealPos);
 
-	// Final solid-obstacle verification so slotPos is NEVER placed outside a train car wall / closed door / fence!
+	// Final solid-obstacle & continuous-ground verification so slotPos is NEVER placed outside a train car wall,
+	// closed door, fence, or floating out over a bridge railing / open stairwell!
 	float verifyFrac;
 	if (!BotAI_TraceWalkStep(leader, leaderPos, idealPos, verifyFrac))
 	{
@@ -1242,6 +1262,10 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 			idealPos = leaderPos;
 		}
 	}
+	if (BotAI_GetDistXY(leaderPos, idealPos) > 12.0 && !BotAI_HasWalkableDirectPath(leader, leaderPos, idealPos))
+	{
+		idealPos = leaderPos;
+	}
 
 	bool leaderInEnd = BotAI_IsInEndSafeOrEscape(leader);
 
@@ -1249,7 +1273,7 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 	if (area != Address_Null && !L4D_NavArea_IsBlocked(area, TEAM_SURVIVOR, false))
 	{
 		float navZ = L4D_NavArea_GetZ(area, idealPos);
-		if (FloatAbs(navZ - leaderPos[2]) <= 64.0)
+		if (FloatAbs(navZ - leaderPos[2]) <= 30.0)
 		{
 			float candOut[3];
 			candOut[0] = idealPos[0];
@@ -1265,6 +1289,59 @@ void Formation_ComputeSafePos(int leader, const float leaderPos[3], float headin
 	}
 
 	outPos = leaderPos;
+}
+
+// Finds a clear landing spot ON THE LEADER'S PLATFORM (away from the staircase rim and not inside the human's hitbox!)
+// so bots climbing narrow stairs step cleanly onto the upper deck and fan out instead of jamming at the top step!
+void Formation_ComputeUpperPlatformGoal(int leader, const float leaderPos[3], const float botPos[3], float headingYaw, int slotIdx, const float baseSlotPos[3], float outGoal[3])
+{
+	if (FloatAbs(baseSlotPos[2] - leaderPos[2]) <= 24.0
+		&& BotAI_GetDistXY(baseSlotPos, leaderPos) >= 40.0
+		&& BotAI_HasWalkableDirectPath(leader, leaderPos, baseSlotPos))
+	{
+		outGoal = baseSlotPos;
+		return;
+	}
+
+	// Prefer moving PAST the human deeper onto the upper deck (away from the lower stair approach)
+	float awayX = leaderPos[0] - botPos[0];
+	float awayY = leaderPos[1] - botPos[1];
+	float prefYaw = ((awayX * awayX + awayY * awayY) > 16.0)
+		? RadToDeg(ArcTangent2(awayY, awayX))
+		: headingYaw;
+
+	// Fan out different bots slightly left/right so 2~3 bots climbing the same stairs don't fight for one exact tile
+	float slotSpread = (slotIdx == 0) ? 0.0 : ((slotIdx % 2 == 1) ? 35.0 : -35.0);
+	static const float offsets[8] = { 0.0, 35.0, -35.0, 70.0, -70.0, 110.0, -110.0, 150.0 };
+	static const float radii[2]   = { 95.0, 60.0 };
+
+	for (int r = 0; r < 2; r++)
+	{
+		float radDist = radii[r];
+		for (int a = 0; a < 8; a++)
+		{
+			float deg = BotAI_NormalizeAngle(prefYaw + slotSpread + offsets[a]);
+			float rad = DegToRad(deg);
+			float cand[3];
+			cand[0] = leaderPos[0] + Cosine(rad) * radDist;
+			cand[1] = leaderPos[1] + Sine(rad) * radDist;
+			cand[2] = leaderPos[2];
+
+			if (!BotAI_HasWalkableDirectPath(leader, leaderPos, cand)) continue;
+
+			Address area = L4D_GetNearestNavArea(cand, 64.0, false, false, false, TEAM_SURVIVOR);
+			if (area == Address_Null || L4D_NavArea_IsBlocked(area, TEAM_SURVIVOR, false)) continue;
+
+			float nz = L4D_NavArea_GetZ(area, cand);
+			if (FloatAbs(nz - leaderPos[2]) > 24.0) continue;
+
+			cand[2] = nz;
+			outGoal = cand;
+			return;
+		}
+	}
+
+	outGoal = leaderPos;
 }
 
 bool Formation_HasMajorThreat(const float botPos[3], const float enragedWitchPos[8][3], int enragedWitchCount)
@@ -1585,7 +1662,7 @@ void Formation_UpdateLadderQueue(float now)
 					g_fLadderTurnOffTime = 0.0;
 				}
 			}
-			else if (now >= g_fLadderTurnUntil || dTurn > 240.0)
+			else if (now >= g_fLadderTurnUntil || dTurn > 105.0)
 			{
 				g_iLadderTurnBot     = 0;
 				g_bLadderTurnWasOn   = false;
@@ -1631,11 +1708,12 @@ void Formation_UpdateLadderQueue(float now)
 		}
 	}
 
-	// Pass 2: Before grabbing an unoccupied ladder, grant the turn permit to ONLY ONE bot (closest to ladder)
+	// Pass 2: Before grabbing an unoccupied survivor ladder, grant the turn permit to ONLY ONE bot right at the ladder mouth
+	// (Tight 80u radius & 3.0s unattached timeout so bots climbing adjacent staircases are NEVER false-locked!)
 	if (g_iLadderTurnBot == 0)
 	{
 		int bestBot = 0;
-		float bestDist = 175.0;
+		float bestDist = 82.0;
 		float bestLad[3];
 
 		for (int b = 1; b <= MaxClients; b++)
@@ -1650,7 +1728,7 @@ void Formation_UpdateLadderQueue(float now)
 			GetClientAbsOrigin(leader, leaderPos);
 			if (FloatAbs(leaderPos[2] - botPos[2]) < 56.0) continue;
 
-			if (Formation_FindNearbyLadder(botPos, 170.0, 96.0, ladPos))
+			if (Formation_FindNearbyLadder(botPos, 80.0, 48.0, ladPos))
 			{
 				float d = BotAI_GetDistXY(botPos, ladPos);
 				if (d < bestDist)
@@ -1666,13 +1744,13 @@ void Formation_UpdateLadderQueue(float now)
 		{
 			g_iLadderTurnBot     = bestBot;
 			g_fLadderTurnPos     = bestLad;
-			g_fLadderTurnUntil   = now + 6.5;
+			g_fLadderTurnUntil   = now + 3.0;
 			g_fLadderTurnOffTime = 0.0;
 			g_bLadderTurnWasOn   = false;
 		}
 	}
 
-	// Hold back every OTHER bot approaching the same ladder, and proactively clear any bot standing at its top exit!
+	// Hold back every OTHER bot crowding the same ladder shaft, and proactively clear any bot standing at its top exit!
 	if (g_iLadderTurnBot > 0)
 	{
 		float turnBotPos[3];
@@ -1687,7 +1765,7 @@ void Formation_UpdateLadderQueue(float now)
 			GetClientAbsOrigin(b, botPos);
 			float dXY = BotAI_GetDistXY(botPos, g_fLadderTurnPos);
 			float dZ  = FloatAbs(botPos[2] - g_fLadderTurnPos[2]);
-			if (dXY > 160.0 || dZ > 260.0) continue;
+			if (dXY > 96.0 || dZ > 180.0) continue;
 
 			// If this bot is already UP TOP near the exit while g_iLadderTurnBot is climbing from below -> clear the rim!
 			if (botPos[2] >= turnBotPos[2] + 48.0 && dXY < 115.0)
@@ -1899,6 +1977,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (!BotAI_IsAliveBot(bot) || g_bFormationRescuing[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot])
 		{
 			g_bFormFollowing[bot] = false;
+			g_bElevClimbing[bot]  = false;
 			g_fFormFarSince[bot]  = 0.0;
 			continue;
 		}
@@ -1906,6 +1985,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (g_bLadderWaiting[bot] || g_bLadderClearing[bot])
 		{
 			// Yield ladder entry or actively clear the top exit rim before resuming formation!
+			g_bElevClimbing[bot] = false;
 			Formation_ReleaseFollow(bot, true);
 			g_fFormFarSince[bot] = 0.0;
 			continue;
@@ -1914,6 +1994,7 @@ Action Formation_Timer_Update(Handle timer)
 		int leader = g_iFormationLeader[bot];
 		if (!BotAI_IsAliveHuman(leader))
 		{
+			g_bElevClimbing[bot] = false;
 			Formation_ReleaseFollow(bot, true);
 			g_fFormFarSince[bot] = 0.0;
 			continue;
@@ -1922,12 +2003,14 @@ Action Formation_Timer_Update(Handle timer)
 		if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot))
 		{
 			g_bFormFollowing[bot] = false;
+			g_bElevClimbing[bot]  = false;
 			g_fFormFarSince[bot]  = 0.0;
 			continue;
 		}
 
 		if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0)
 		{
+			g_bElevClimbing[bot] = false;
 			Formation_ReleaseFollow(bot, true);
 			g_fFormFarSince[bot] = 0.0;
 			continue;
@@ -1936,6 +2019,7 @@ Action Formation_Timer_Update(Handle timer)
 		if (BotAI_IsHigherPriorityThanFormation(bot))
 		{
 			g_bFormFollowing[bot]    = false;
+			g_bElevClimbing[bot]     = false;
 			g_bFormStrafeSlot[bot]   = false;
 			g_bFormCanOverwatch[bot] = false;
 			g_fFormFarSince[bot]     = 0.0;
@@ -1960,6 +2044,7 @@ Action Formation_Timer_Update(Handle timer)
 
 		if (leaderInEnd)
 		{
+			g_bElevClimbing[bot] = false;
 			if (botInEnd)
 			{
 				// Both inside! If any alive teammate is STILL outside and we are clogging the single doorway, step deeper inside!
@@ -2108,8 +2193,30 @@ Action Formation_Timer_Update(Handle timer)
 			&& !L4D_IsPlayerHangingFromLedge(leader)
 			&& !L4D_IsInFirstCheckpoint(leader));
 
-		// High-priority platform regroup: human climbed stairs/ladder onto upper/different platform, or horde defense spread out!
-		bool elevationSplit   = (g_bFormElevRegroup && leaderGrounded && heightDiff >= 68.0);
+		// Sticky hysteresis for platform/staircase regroup:
+		// Enter at heightDiff >= 56u, and STAY committed until heightDiff <= 22u (reached the human's actual floor!)
+		// Eliminates mid-staircase cancel/oscillation when combat or Spitter happens halfway up the stairs!
+		if (g_bFormElevRegroup && leaderGrounded)
+		{
+			if (heightDiff >= 56.0)
+			{
+				g_bElevClimbing[bot] = true;
+			}
+			else if (heightDiff <= 22.0)
+			{
+				g_bElevClimbing[bot]        = false;
+				g_fElevProgressTime[bot]    = 0.0;
+				g_fElevNativeUntil[bot]     = 0.0;
+			}
+		}
+		else
+		{
+			g_bElevClimbing[bot]     = false;
+			g_fElevProgressTime[bot] = 0.0;
+			g_fElevNativeUntil[bot]  = 0.0;
+		}
+
+		bool elevationSplit   = g_bElevClimbing[bot];
 		bool hordeSpreadSplit = (g_bFormElevRegroup && g_bHordeActive && leaderGrounded && distToLeader >= 210.0);
 
 		bool majorThreat = Formation_HasMajorThreat(botPos, enragedWitchPos, enragedWitchCount);
@@ -2152,9 +2259,10 @@ Action Formation_Timer_Update(Handle timer)
 
 		float headingYaw = g_fFormLeaderYaw[leader];
 		Formation_ComputeSafePos(leader, leaderPos, headingYaw, posOff, g_fFormDist * distScale, slotPos);
-		if (elevationSplit && FloatAbs(slotPos[2] - leaderPos[2]) > 48.0)
+		if (elevationSplit)
 		{
-			slotPos = leaderPos;
+			// Pick a clean upper-deck landing goal past the stair opening (never mid-stairs or inside the human!)
+			Formation_ComputeUpperPlatformGoal(leader, leaderPos, botPos, headingYaw, g_iFormSlotIdx[bot], slotPos, slotPos);
 		}
 		float distToSlot = GetVectorDistance(botPos, slotPos);
 
@@ -2172,7 +2280,7 @@ Action Formation_Timer_Update(Handle timer)
 		}
 
 		float stopMargin = g_bFormLeaderStationary[leader] ? (effStopDist + 30.0) : effStopDist;
-		if (distToSlot <= stopMargin && heightDiff < 56.0)
+		if (!elevationSplit && distToSlot <= stopMargin && heightDiff <= 28.0)
 		{
 			Formation_ReleaseFollow(bot, true);
 			if (g_bFormOverwatch && !majorThreat && now >= g_fFormRecentCombat[bot] && nearestCiSqr > 360000.0)
@@ -2183,11 +2291,12 @@ Action Formation_Timer_Update(Handle timer)
 		}
 
 		// During an open-ground horde, keep holding !formation tightly around human while shooting (only pause if zombie < 95u!)
-		// Strict player-hull walkable path check: NEVER straight-line strafe into train walls, props, closed doors, or dropoffs!
+		// NEVER use straight-line 2D strafing on stairs / height changes — always let NavMesh climb stairs cleanly!
 		float strafeCommonSqr = g_bHordeActive ? 9025.0 : 32400.0;
-		bool canDirectStrafe = (!recentDmg && !majorThreat && nearestCiSqr > strafeCommonSqr
+		bool canDirectStrafe = (!elevationSplit && !recentDmg && !majorThreat && nearestCiSqr > strafeCommonSqr
 			&& distToSlot <= 400.0
-			&& FloatAbs(slotPos[2] - botPos[2]) <= 48.0
+			&& heightDiff <= 26.0
+			&& FloatAbs(slotPos[2] - botPos[2]) <= 22.0
 			&& GetEntityMoveType(bot) != MOVETYPE_LADDER
 			&& BotAI_HasWalkableDirectPath(bot, botPos, slotPos));
 
@@ -2239,17 +2348,51 @@ Action Formation_Timer_Update(Handle timer)
 		if (elevationSplit || hordeSpreadSplit)
 		{
 			bool tankNear = (g_fFormTankSqr > 0.0 && Horde_HasTankNear(botPos, SquareRoot(g_fFormTankSqr)));
-			bool pointBlankSlap = (nearestCiSqr <= 6084.0); // 78^2
-			if (tankNear || pointBlankSlap || g_bCombatFlankingRiot[bot] || g_bCombatKitingTank[bot])
+			// During stair climb, Combat module shoves point-blank commons automatically — only abort climb for Tank/Riot!
+			bool pointBlankAbort = (!elevationSplit && nearestCiSqr <= 6084.0);
+			if (tankNear || pointBlankAbort || g_bCombatFlankingRiot[bot] || g_bCombatKitingTank[bot])
 			{
 				Formation_ReleaseFollow(bot, true);
+				continue;
+			}
+
+			if (elevationSplit)
+			{
+				// Track stair-climbing progress: smooth 2.0s NavMesh cadence + automatic 2.2s native AI handover if jammed!
+				if (g_fElevProgressTime[bot] <= 0.0 || GetVectorDistance(botPos, g_fElevLastPos[bot]) >= 22.0)
+				{
+					g_fElevLastPos[bot]      = botPos;
+					g_fElevProgressTime[bot] = now;
+				}
+
+				if (now < g_fElevNativeUntil[bot])
+				{
+					Formation_ReleaseFollow(bot, true);
+					continue;
+				}
+				if ((now - g_fElevProgressTime[bot]) >= 2.2)
+				{
+					g_fElevNativeUntil[bot]  = now + 2.2;
+					g_fElevProgressTime[bot] = now;
+					Formation_ReleaseFollow(bot, true);
+					continue;
+				}
+
+				bool goalShifted = (GetVectorDistance(slotPos, g_fElevGoalPos[bot]) > 96.0);
+				if (!g_bFormFollowing[bot] || now >= g_fFormPulseEnd[bot] || goalShifted)
+				{
+					g_bFormFollowing[bot] = true;
+					g_fFormPulseEnd[bot]  = now + 2.0;
+					g_fElevGoalPos[bot]   = slotPos;
+					L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, slotPos);
+				}
 				continue;
 			}
 
 			if (!g_bFormFollowing[bot] || now >= g_fFormPulseEnd[bot])
 			{
 				g_bFormFollowing[bot] = true;
-				g_fFormPulseEnd[bot]  = now + 0.90;
+				g_fFormPulseEnd[bot]  = now + 1.10;
 				L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, slotPos);
 			}
 			continue;

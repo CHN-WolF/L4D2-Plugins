@@ -10,7 +10,7 @@ A curated collection of custom-built and enhanced Left 4 Dead 2 SourceMod plugin
 
 ## Plugins & Enhancements
 
-### 1. `l4d2_bot_ai_suite` — Human-Like Survivor Bot AI Suite (Original, `v1.8.2`)
+### 1. `l4d2_bot_ai_suite` — Human-Like Survivor Bot AI Suite (Original, `v1.8.3`)
 
 An all-in-one 10-module Survivor Bot overhaul that replaces robotic behavior, wallhack snapping, and poor teamwork with natural human-like play:
 

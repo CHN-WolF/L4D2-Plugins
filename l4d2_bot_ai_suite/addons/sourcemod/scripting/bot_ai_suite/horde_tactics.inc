@@ -1319,7 +1319,7 @@ void Horde_UpdateDefenseHolds(float now, const float ciPos[HORDE_MAX_CI][3], int
 			continue;
 		}
 
-		bool directPath = (distXY <= 260.0 && dz <= 48.0 && BotAI_HasWalkableDirectPath(bot, botPos, slotPos));
+		bool directPath = (!g_bElevClimbing[bot] && distXY <= 260.0 && dz <= 22.0 && BotAI_HasWalkableDirectPath(bot, botPos, slotPos));
 
 		if (directPath)
 		{
