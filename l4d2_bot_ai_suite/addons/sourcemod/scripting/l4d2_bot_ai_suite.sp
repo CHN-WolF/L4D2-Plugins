@@ -55,6 +55,7 @@ public void OnAllPluginsLoaded()
 {
 	g_bItemHintAvailable = LibraryExists("l4d2_item_hint");
 	SafeRevive_OnLibrariesChanged();
+	Combat_RefreshExternalPatches();
 }
 
 public void OnLibraryAdded(const char[] name)
@@ -256,9 +257,16 @@ void Suite_ClearAllBile()
 void Suite_Event_WeaponFire(Event event, const char[] name, bool dontBroadcast)
 {
 	int client = GetClientOfUserId(event.GetInt("userid"));
-	if (client > 0 && client <= MaxClients && IsClientInGame(client) && !IsFakeClient(client) && GetClientTeam(client) == TEAM_SURVIVOR)
+	if (client > 0 && client <= MaxClients && IsClientInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
 	{
-		g_fHumanLastFire[client] = GetGameTime();
+		if (!IsFakeClient(client))
+		{
+			g_fHumanLastFire[client] = GetGameTime();
+		}
+		else
+		{
+			Combat_OnBotWeaponFire(client);
+		}
 	}
 }
 
@@ -514,6 +522,12 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 
 	// Priority 4 (Final Movement Safety Guard): Never step into or cross a human player's gun line!
 	if (BotAI_ApplyHumanFireLineAvoidance(client, buttons, vel, angles))
+	{
+		changed = true;
+	}
+
+	// Priority 5 (Weapon Integrity Guard): Keep bot M60 at 0 rounds without dropping, switch to secondary when empty
+	if (Combat_GuardBotM60(client, buttons))
 	{
 		changed = true;
 	}

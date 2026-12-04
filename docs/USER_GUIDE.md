@@ -42,7 +42,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.8.1` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.8.2` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
@@ -55,9 +55,9 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `!trigger` | Everyone | Dispatches the nearest idle bot to walk over and activate the targeted or nearby switch/finale radio |
 | `!crown` | Everyone | Orders a nearby loaded shotgun bot to walk up and point-blank crown a calm Witch |
 
-#### ConVar Reference (93 ConVars)
+#### ConVar Reference (98 ConVars)
 
-##### 1.1 Human-Like Combat & Vision (`combat.inc`, 22 ConVars)
+##### 1.1 Human-Like Combat & Vision (`combat.inc`, 23 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -81,6 +81,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_combat_deadstop_chance` | `"65"` | Human-like success chance (`0–100`) to deadstop pouncing Hunters/Jockeys |
 | `l4d2_bot_ai_unlimited_ammo` | `"1"` | Unlimited primary reserve ammo for bots (skips M60) |
 | `l4d2_bot_ai_keep_primary` | `"1"` | Prevent bots from switching to pistols while primary ammo remains (allows melee/supplies) |
+| `l4d2_bot_ai_m60_no_drop` | `"1"` | Keep bot M60 when 150 rounds run empty, auto-switch to secondary, and refill back to 150 at ammo piles (compatible with `l4d2_M60_nodrop_ammopile_patch`) |
 | `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance while firing and routing around obstacles |
 | `l4d2_bot_ai_combat_tank_safe_dist` | `"460.0"` | Minimum safe distance maintained from Tanks |
 
@@ -109,7 +110,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_si_voice_cooldown` | `"3.5"` | Minimum team-wide interval between voice callouts (seconds) |
 | `l4d2_bot_ai_si_auto_mark` | `"1"` | Automatically call `l4d2_item_hint` when a bot visually spots an SI/Tank/Witch (no wallhack or spam) |
 
-##### 1.3 Walk-to-Pickup Scavenging & Auto-Trigger (`scavenge.inc` / `autotrigger.inc`, 19 ConVars)
+##### 1.3 Walk-to-Pickup Scavenging & Auto-Trigger (`scavenge.inc` / `autotrigger.inc`, 23 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -124,6 +125,10 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_scavenge_throwables` | `"1"` | Pick up Molotovs, pipe bombs, and bile jars |
 | `l4d2_bot_ai_scavenge_laser` | `"1"` | Walk up to laser sight boxes when primary weapon lacks a laser |
 | `l4d2_bot_ai_scavenge_upg_ammo` | `"1"` | Walk up to deployed incendiary/explosive ammo packs to load special ammo |
+| `l4d2_bot_ai_scavenge_t3` | `"1"` | Actively upgrade to T3 weapons (M60 / Grenade Launcher capped at 1 per bot squad / Chainsaw) while politely yielding to nearby humans |
+| `l4d2_bot_ai_scavenge_t3_yield_dist` | `"220.0"` | Distance within which bots always yield a T3 pickup to a living human who lacks that T3 slot |
+| `l4d2_bot_ai_scavenge_t3_yield_time` | `"4.0"` | Seconds bots wait after spotting a T3 weapon while a human is within 480u (continues yielding if human walks toward it) |
+| `l4d2_bot_ai_scavenge_ammo_pile` | `"1"` | Walk up to ammo piles to refill empty/low M60 back to 150 rounds (or normal primaries when unlimited ammo is off) |
 | `l4d2_bot_ai_trigger_enable` | `"1"` | Master toggle for walking up to trigger official/custom map switches |
 | `l4d2_bot_ai_trigger_range` | `"450.0"` | Max distance to detect and walk to a switch |
 | `l4d2_bot_ai_trigger_threat_range` | `"450.0"` | Prioritize combat over switches when SI/Tank is within this range |

@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.1"
+#define SUITE_VERSION  "1.8.2"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"

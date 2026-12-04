@@ -1,16 +1,20 @@
 // ====================================================================================================
-// Module 4: Walk-To-Pickup Visible Needed Items, Special Ammo & Laser Sights (Zero Remote Auto-Suck)
+// Module 4: Walk-To-Pickup Visible Supplies, T3 Weapons (M60/GL/Chainsaw), Ammo Piles & Laser Sights
 // ====================================================================================================
 
-#define ITEM_KIND_NONE     0
-#define ITEM_KIND_SLOT2    1
-#define ITEM_KIND_SLOT3    2
-#define ITEM_KIND_SLOT4    3
-#define ITEM_KIND_LASER    4
-#define ITEM_KIND_UPG_AMMO 5
-#define ITEM_KIND_SLOT0    6
-#define SCAV_MAX_BL        12
-#define SCAV_MAX_CANDS     128
+#define ITEM_KIND_NONE         0
+#define ITEM_KIND_SLOT2        1
+#define ITEM_KIND_SLOT3        2
+#define ITEM_KIND_SLOT4        3
+#define ITEM_KIND_LASER        4
+#define ITEM_KIND_UPG_AMMO     5
+#define ITEM_KIND_SLOT0        6
+#define ITEM_KIND_T3_PRIMARY   7
+#define ITEM_KIND_T3_SECONDARY 8
+#define ITEM_KIND_AMMO_PILE    9
+#define SCAV_MAX_BL            12
+#define SCAV_MAX_CANDS         128
+#define SCAV_MAX_T3_SEEN       32
 
 ConVar g_hScavEnable;
 ConVar g_hScavRange;
@@ -21,6 +25,10 @@ ConVar g_hScavMeds;
 ConVar g_hScavPills;
 ConVar g_hScavLaser;
 ConVar g_hScavUpgAmmo;
+ConVar g_hScavT3;
+ConVar g_hScavT3YieldDist;
+ConVar g_hScavT3YieldTime;
+ConVar g_hScavAmmoPile;
 ConVar g_hScavThreatRange;
 ConVar g_hScavDropGrace;
 
@@ -33,6 +41,10 @@ bool  g_bScavMeds = true;
 bool  g_bScavPills = true;
 bool  g_bScavLaser = true;
 bool  g_bScavUpgAmmo = true;
+bool  g_bScavT3 = true;
+float g_fScavT3YieldDist = 220.0;
+float g_fScavT3YieldTime = 4.0;
+bool  g_bScavAmmoPile = true;
 float g_fScavThreatSqr = 250000.0;
 float g_fScavDropGrace = 6.0;
 
@@ -47,6 +59,11 @@ float  g_fScavNextScan[MAXPLAYERS + 1];
 int    g_iScavBLRef[MAXPLAYERS + 1][SCAV_MAX_BL];
 float  g_fScavBLUntil[MAXPLAYERS + 1][SCAV_MAX_BL];
 int    g_iScavBLCursor[MAXPLAYERS + 1];
+
+// Ring-buffer tracking first time each T3 weapon was spotted (ensures polite human-priority yield!)
+int    g_iScavT3SeenRef[SCAV_MAX_T3_SEEN];
+float  g_fScavT3SeenTime[SCAV_MAX_T3_SEEN];
+int    g_iScavT3SeenCursor = 0;
 
 float  g_fScavEntIgnoreUntil[2048];
 
@@ -64,6 +81,10 @@ void Scavenge_Init()
 	g_hScavPills       = CreateConVar("l4d2_bot_ai_scavenge_pills", "1", "[走路捡物资] 0=不捡, 1=主动走去捡止痛药/肾上腺素", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hScavLaser       = CreateConVar("l4d2_bot_ai_scavenge_laser", "1", "[走路捡物资] 0=不装, 1=主武器无激光时主动走去装激光", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hScavUpgAmmo     = CreateConVar("l4d2_bot_ai_scavenge_upg_ammo", "1", "[走路捡物资] 0=不拿, 1=队友放下燃烧/高爆弹药包后主动走去领取特殊弹药", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hScavT3          = CreateConVar("l4d2_bot_ai_scavenge_t3", "1", "[走路捡物资] 0=不捡, 1=真人不要或离开后，AI主动走去拾取T3稀有武器(M60/榴弹发射器/电锯)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hScavT3YieldDist = CreateConVar("l4d2_bot_ai_scavenge_t3_yield_dist", "220.0", "[走路捡物资] 礼让真人半径: 有无同类T3的真人在武器此距离内时AI绝不抢捡", FCVAR_NOTIFY, true, 0.0, true, 600.0);
+	g_hScavT3YieldTime = CreateConVar("l4d2_bot_ai_scavenge_t3_yield_time", "4.0", "[走路捡物资] 礼让真人等待秒数: 有真人在附近480u内时AI发现T3后等待确认真人不拿再去捡", FCVAR_NOTIFY, true, 0.0, true, 20.0);
+	g_hScavAmmoPile    = CreateConVar("l4d2_bot_ai_scavenge_ammo_pile", "1", "[走路捡物资] 0=关闭, 1=AI持有M60低弹/空弹(或关闭无限备弹时的主武器)路过子弹堆时主动走去补充弹药", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hScavThreatRange = CreateConVar("l4d2_bot_ai_scavenge_threat_range", "500.0", "[走路捡物资] 此距离内有可见特感/Tank/狂暴Witch时暂停捡物", FCVAR_NOTIFY, true, 0.0, true, 1500.0);
 	g_hScavDropGrace   = CreateConVar("l4d2_bot_ai_scavenge_drop_grace", "6.0", "[走路捡物资] 玩家丢弃物品后多少秒内电脑不抢捡", FCVAR_NOTIFY, true, 1.0, true, 30.0);
 
@@ -76,6 +97,10 @@ void Scavenge_Init()
 	g_hScavPills.AddChangeHook(Scavenge_OnCvarChanged);
 	g_hScavLaser.AddChangeHook(Scavenge_OnCvarChanged);
 	g_hScavUpgAmmo.AddChangeHook(Scavenge_OnCvarChanged);
+	g_hScavT3.AddChangeHook(Scavenge_OnCvarChanged);
+	g_hScavT3YieldDist.AddChangeHook(Scavenge_OnCvarChanged);
+	g_hScavT3YieldTime.AddChangeHook(Scavenge_OnCvarChanged);
+	g_hScavAmmoPile.AddChangeHook(Scavenge_OnCvarChanged);
 	g_hScavThreatRange.AddChangeHook(Scavenge_OnCvarChanged);
 	g_hScavDropGrace.AddChangeHook(Scavenge_OnCvarChanged);
 }
@@ -91,16 +116,20 @@ void Scavenge_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] n
 
 void Scavenge_RefreshCvars()
 {
-	g_bScavEnable     = g_hScavEnable.BoolValue;
-	g_fScavRange      = g_hScavRange.FloatValue;
-	g_fScavLeash      = g_hScavLeash.FloatValue;
-	g_fScavPickupDist = g_hScavPickupDist.FloatValue;
-	g_bScavThrowables = g_hScavThrowables.BoolValue;
-	g_bScavMeds       = g_hScavMeds.BoolValue;
-	g_bScavPills      = g_hScavPills.BoolValue;
-	g_bScavLaser      = g_hScavLaser.BoolValue;
-	g_bScavUpgAmmo    = g_hScavUpgAmmo.BoolValue;
-	g_fScavDropGrace  = g_hScavDropGrace.FloatValue;
+	g_bScavEnable      = g_hScavEnable.BoolValue;
+	g_fScavRange       = g_hScavRange.FloatValue;
+	g_fScavLeash       = g_hScavLeash.FloatValue;
+	g_fScavPickupDist  = g_hScavPickupDist.FloatValue;
+	g_bScavThrowables  = g_hScavThrowables.BoolValue;
+	g_bScavMeds        = g_hScavMeds.BoolValue;
+	g_bScavPills       = g_hScavPills.BoolValue;
+	g_bScavLaser       = g_hScavLaser.BoolValue;
+	g_bScavUpgAmmo     = g_hScavUpgAmmo.BoolValue;
+	g_bScavT3          = g_hScavT3.BoolValue;
+	g_fScavT3YieldDist = g_hScavT3YieldDist.FloatValue;
+	g_fScavT3YieldTime = g_hScavT3YieldTime.FloatValue;
+	g_bScavAmmoPile    = g_hScavAmmoPile.BoolValue;
+	g_fScavDropGrace   = g_hScavDropGrace.FloatValue;
 
 	float tr = g_hScavThreatRange.FloatValue;
 	g_fScavThreatSqr = (tr > 0.0) ? (tr * tr) : 0.0;
@@ -134,6 +163,12 @@ void Scavenge_ResetAll(bool issueReset)
 		Scavenge_ClearBL(i);
 		g_fScavNextScan[i] = 0.0;
 	}
+	for (int k = 0; k < SCAV_MAX_T3_SEEN; k++)
+	{
+		g_iScavT3SeenRef[k]  = INVALID_ENT_REFERENCE;
+		g_fScavT3SeenTime[k] = 0.0;
+	}
+	g_iScavT3SeenCursor = 0;
 	for (int e = 0; e < sizeof(g_fScavEntIgnoreUntil); e++)
 	{
 		g_fScavEntIgnoreUntil[e] = 0.0;
@@ -352,6 +387,190 @@ bool Scavenge_CanSeeItem(int bot, const float botEye[3], int ent, const float it
 	return false;
 }
 
+// Records first discovery time of a T3 weapon entity and returns how long it has been observed
+float Scavenge_GetT3SeenAge(int entRef, float now)
+{
+	for (int k = 0; k < SCAV_MAX_T3_SEEN; k++)
+	{
+		if (g_iScavT3SeenRef[k] == entRef)
+		{
+			return (now - g_fScavT3SeenTime[k]);
+		}
+	}
+	int slot = g_iScavT3SeenCursor % SCAV_MAX_T3_SEEN;
+	g_iScavT3SeenCursor = (slot + 1) % SCAV_MAX_T3_SEEN;
+	g_iScavT3SeenRef[slot]  = entRef;
+	g_fScavT3SeenTime[slot] = now;
+	return 0.0;
+}
+
+bool Scavenge_ClientHasLoadedT3InSlot(int client, int kind)
+{
+	if (kind == ITEM_KIND_T3_PRIMARY)
+	{
+		int primary = GetPlayerWeaponSlot(client, 0);
+		if (primary <= MaxClients || !IsValidEntity(primary)) return false;
+		char cls[40];
+		GetEntityClassname(primary, cls, sizeof(cls));
+		if (strcmp(cls, "weapon_rifle_m60") == 0)
+		{
+			int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+			return (clip > 0);
+		}
+		return (strcmp(cls, "weapon_grenade_launcher") == 0);
+	}
+	if (kind == ITEM_KIND_T3_SECONDARY)
+	{
+		int sec = GetPlayerWeaponSlot(client, 1);
+		if (sec <= MaxClients || !IsValidEntity(sec)) return false;
+		char cls[40];
+		GetEntityClassname(sec, cls, sizeof(cls));
+		if (strcmp(cls, "weapon_chainsaw") == 0)
+		{
+			int clip = HasEntProp(sec, Prop_Send, "m_iClip1") ? GetEntProp(sec, Prop_Send, "m_iClip1") : 0;
+			return (clip > 0);
+		}
+	}
+	return false;
+}
+
+// Polite human-priority T3 yield: never snatch M60 / Grenade Launcher / Chainsaw from under a human player's nose!
+// Yields if a human without that T3 slot is within yieldDist, walking toward it (<= 480u), or within 480u before yieldTime elapses.
+bool Scavenge_IsT3YieldingToHuman(int ent, int kind, const float itemPos[3], float now)
+{
+	if (kind != ITEM_KIND_T3_PRIMARY && kind != ITEM_KIND_T3_SECONDARY) return false;
+
+	int entRef = EntIndexToEntRef(ent);
+	float seenAge = Scavenge_GetT3SeenAge(entRef, now);
+
+	float hPos[3], hVel[3];
+	bool anyHumanNearby = false;
+
+	for (int h = 1; h <= MaxClients; h++)
+	{
+		if (!BotAI_IsAliveHuman(h)) continue;
+		if (Scavenge_ClientHasLoadedT3InSlot(h, kind)) continue; // Human already holds a loaded T3 in this slot!
+
+		GetClientAbsOrigin(h, hPos);
+		if (FloatAbs(hPos[2] - itemPos[2]) > 140.0) continue;
+
+		float dist = GetVectorDistance(hPos, itemPos);
+		if (g_fScavT3YieldDist > 0.0 && dist <= g_fScavT3YieldDist)
+		{
+			return true; // Human is standing right next to this T3 weapon -> always let human pick first!
+		}
+
+		if (dist <= 480.0)
+		{
+			anyHumanNearby = true;
+
+			// If human is actively walking toward this T3 weapon, always yield!
+			GetEntPropVector(h, Prop_Data, "m_vecVelocity", hVel);
+			float spdXY = SquareRoot(hVel[0] * hVel[0] + hVel[1] * hVel[1]);
+			if (spdXY >= 45.0)
+			{
+				float toX = itemPos[0] - hPos[0];
+				float toY = itemPos[1] - hPos[1];
+				float toLen = SquareRoot(toX * toX + toY * toY);
+				if (toLen > 1.0)
+				{
+					float dot = (hVel[0] / spdXY) * (toX / toLen) + (hVel[1] / spdXY) * (toY / toLen);
+					if (dot > 0.35) return true;
+				}
+			}
+		}
+	}
+
+	if (anyHumanNearby && g_fScavT3YieldTime > 0.0 && seenAge < g_fScavT3YieldTime)
+	{
+		return true;
+	}
+
+	return false;
+}
+
+bool Scavenge_IsEntityGrenadeLauncher(int ent)
+{
+	if (ent <= MaxClients || !IsValidEntity(ent)) return false;
+	char cls[48];
+	GetEntityClassname(ent, cls, sizeof(cls));
+	if (strcmp(cls, "weapon_grenade_launcher_spawn") == 0 || strcmp(cls, "weapon_grenade_launcher") == 0) return true;
+	if (strcmp(cls, "weapon_spawn") == 0 && HasEntProp(ent, Prop_Send, "m_weaponID"))
+	{
+		return (view_as<L4D2WeaponId>(GetEntProp(ent, Prop_Send, "m_weaponID")) == L4D2WeaponId_GrenadeLauncher);
+	}
+	return false;
+}
+
+// Limits squad bots to at most 1 Grenade Launcher so bots keep balanced hitscan/close-quarters firepower
+bool Scavenge_SquadAlreadyHasBotGL(int selfBot)
+{
+	char cls[40];
+	for (int b = 1; b <= MaxClients; b++)
+	{
+		if (b == selfBot || !BotAI_IsAliveBot(b)) continue;
+		int primary = GetPlayerWeaponSlot(b, 0);
+		if (primary > MaxClients && IsValidEntity(primary))
+		{
+			GetEntityClassname(primary, cls, sizeof(cls));
+			if (strcmp(cls, "weapon_grenade_launcher") == 0) return true;
+		}
+		if (g_bScavengeActive[b] && g_iScavTargetKind[b] == ITEM_KIND_T3_PRIMARY)
+		{
+			int tEnt = EntRefToEntIndex(g_iScavTargetRef[b]);
+			if (tEnt > MaxClients && Scavenge_IsEntityGrenadeLauncher(tEnt)) return true;
+		}
+	}
+	return false;
+}
+
+bool Scavenge_BotNeedsAmmoPile(int bot, int &outBonusPrio)
+{
+	outBonusPrio = 0;
+	if (!g_bScavAmmoPile) return false;
+
+	int primary = GetPlayerWeaponSlot(bot, 0);
+	if (primary <= MaxClients || !IsValidEntity(primary)) return false;
+
+	char pCls[40];
+	GetEntityClassname(primary, pCls, sizeof(pCls));
+
+	if (strcmp(pCls, "weapon_rifle_m60") == 0)
+	{
+		int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+		if (clip <= 0)
+		{
+			outBonusPrio = 22; // Empty M60 -> high priority refill back to 150!
+			return true;
+		}
+		bool inSafe = ((!L4D_HasAnySurvivorLeftSafeArea() && L4D_IsInFirstCheckpoint(bot)) || L4D_IsInLastCheckpoint(bot));
+		if (clip <= 95 || (inSafe && clip < 140))
+		{
+			outBonusPrio = (clip <= 45) ? 10 : 0;
+			return true;
+		}
+		return false;
+	}
+
+	// Non-M60 primaries only need ammo piles when unlimited bot ammo is disabled
+	if (Combat_IsUnlimitedAmmoEnabled()) return false;
+
+	int reserve = L4D_GetReserveAmmo(bot, primary);
+	int lowThresh = 60;
+	if (strcmp(pCls, "weapon_grenade_launcher") == 0) lowThresh = 12;
+	else if (StrContains(pCls, "shotgun", false) != -1) lowThresh = 32;
+	else if (strcmp(pCls, "weapon_hunting_rifle") == 0 || strncmp(pCls, "weapon_sniper", 13) == 0) lowThresh = 60;
+	else if (strncmp(pCls, "weapon_smg", 10) == 0) lowThresh = 220;
+	else if (strncmp(pCls, "weapon_rifle", 12) == 0) lowThresh = 140;
+
+	if (reserve <= lowThresh)
+	{
+		outBonusPrio = (reserve <= 0) ? 18 : 0;
+		return true;
+	}
+	return false;
+}
+
 bool Scavenge_BotNeedsKind(int bot, int kind, int ent = -1)
 {
 	switch (kind)
@@ -360,6 +579,23 @@ bool Scavenge_BotNeedsKind(int bot, int kind, int ent = -1)
 		case ITEM_KIND_SLOT3: return g_bScavMeds && (GetPlayerWeaponSlot(bot, 3) == -1);
 		case ITEM_KIND_SLOT4: return g_bScavPills && (GetPlayerWeaponSlot(bot, 4) == -1);
 		case ITEM_KIND_SLOT0: return (GetPlayerWeaponSlot(bot, 0) == -1);
+		case ITEM_KIND_T3_PRIMARY:
+		{
+			if (!g_bScavT3) return false;
+			if (Scavenge_ClientHasLoadedT3InSlot(bot, ITEM_KIND_T3_PRIMARY)) return false;
+			if (ent > MaxClients && Scavenge_IsEntityGrenadeLauncher(ent) && Scavenge_SquadAlreadyHasBotGL(bot)) return false;
+			return true;
+		}
+		case ITEM_KIND_T3_SECONDARY:
+		{
+			if (!g_bScavT3) return false;
+			return !Scavenge_ClientHasLoadedT3InSlot(bot, ITEM_KIND_T3_SECONDARY);
+		}
+		case ITEM_KIND_AMMO_PILE:
+		{
+			int dummyBonus = 0;
+			return Scavenge_BotNeedsAmmoPile(bot, dummyBonus);
+		}
 		case ITEM_KIND_LASER:
 		{
 			if (!g_bScavLaser) return false;
@@ -397,12 +633,15 @@ int Scavenge_ClassifyWeaponID(int wpnId, int &priority, char weaponGive[48])
 	{
 		case L4D2WeaponId_FirstAidKit:     { strcopy(weaponGive, sizeof(weaponGive), "weapon_first_aid_kit");          priority = 40; return ITEM_KIND_SLOT3; }
 		case L4D2WeaponId_Defibrillator:   { strcopy(weaponGive, sizeof(weaponGive), "weapon_defibrillator");          priority = 36; return ITEM_KIND_SLOT3; }
+		case L4D2WeaponId_RifleM60:        { strcopy(weaponGive, sizeof(weaponGive), "weapon_rifle_m60");              priority = 34; return ITEM_KIND_T3_PRIMARY; }
 		case L4D2WeaponId_PainPills:       { strcopy(weaponGive, sizeof(weaponGive), "weapon_pain_pills");             priority = 32; return ITEM_KIND_SLOT4; }
 		case L4D2WeaponId_Adrenaline:      { strcopy(weaponGive, sizeof(weaponGive), "weapon_adrenaline");             priority = 30; return ITEM_KIND_SLOT4; }
 		case L4D2WeaponId_Molotov:         { strcopy(weaponGive, sizeof(weaponGive), "weapon_molotov");                priority = 28; return ITEM_KIND_SLOT2; }
 		case L4D2WeaponId_PipeBomb:        { strcopy(weaponGive, sizeof(weaponGive), "weapon_pipe_bomb");              priority = 27; return ITEM_KIND_SLOT2; }
 		case L4D2WeaponId_Vomitjar:        { strcopy(weaponGive, sizeof(weaponGive), "weapon_vomitjar");               priority = 26; return ITEM_KIND_SLOT2; }
+		case L4D2WeaponId_GrenadeLauncher: { strcopy(weaponGive, sizeof(weaponGive), "weapon_grenade_launcher");       priority = 25; return ITEM_KIND_T3_PRIMARY; }
 		case L4D2WeaponId_IncendiaryAmmo:  { strcopy(weaponGive, sizeof(weaponGive), "weapon_upgradepack_incendiary"); priority = 24; return ITEM_KIND_SLOT3; }
+		case L4D2WeaponId_Chainsaw:        { strcopy(weaponGive, sizeof(weaponGive), "weapon_chainsaw");               priority = 24; return ITEM_KIND_T3_SECONDARY; }
 		case L4D2WeaponId_FragAmmo:        { strcopy(weaponGive, sizeof(weaponGive), "weapon_upgradepack_explosive");  priority = 22; return ITEM_KIND_SLOT3; }
 		// Fallback primary guns ONLY when bot has NO primary at all (slot0 == -1)
 		case L4D2WeaponId_RifleAK47:       { strcopy(weaponGive, sizeof(weaponGive), "weapon_rifle_ak47");             priority = 12; return ITEM_KIND_SLOT0; }
@@ -430,6 +669,12 @@ int Scavenge_ClassifyEntity(int ent, const char[] cls, int &priority, char weapo
 	priority = 0;
 	itemCount = 1;
 
+	if (strcmp(cls, "weapon_ammo_spawn") == 0)
+	{
+		priority = 22;
+		itemCount = 99;
+		return ITEM_KIND_AMMO_PILE;
+	}
 	if (strcmp(cls, "upgrade_laser_sight") == 0)
 	{
 		priority = 15;
@@ -470,6 +715,28 @@ int Scavenge_ClassifyEntity(int ent, const char[] cls, int &priority, char weapo
 	{
 		if (!HasEntProp(ent, Prop_Send, "m_weaponID")) return ITEM_KIND_NONE;
 		return Scavenge_ClassifyWeaponID(GetEntProp(ent, Prop_Send, "m_weaponID"), priority, weaponGive);
+	}
+
+	// T3 Rare Weapons: M60, Grenade Launcher & Chainsaw (for dropped non-spawn entities, ignore empty/depleted guns!)
+	if (strcmp(cls, "weapon_rifle_m60_spawn") == 0 || strcmp(cls, "weapon_rifle_m60") == 0)
+	{
+		if (!isSpawn && HasEntProp(ent, Prop_Send, "m_iClip1") && GetEntProp(ent, Prop_Send, "m_iClip1") <= 1) return ITEM_KIND_NONE;
+		strcopy(weaponGive, sizeof(weaponGive), "weapon_rifle_m60");
+		priority = 34;
+		return ITEM_KIND_T3_PRIMARY;
+	}
+	if (strcmp(cls, "weapon_grenade_launcher_spawn") == 0 || strcmp(cls, "weapon_grenade_launcher") == 0)
+	{
+		strcopy(weaponGive, sizeof(weaponGive), "weapon_grenade_launcher");
+		priority = 25;
+		return ITEM_KIND_T3_PRIMARY;
+	}
+	if (strcmp(cls, "weapon_chainsaw_spawn") == 0 || strcmp(cls, "weapon_chainsaw") == 0)
+	{
+		if (!isSpawn && HasEntProp(ent, Prop_Send, "m_iClip1") && GetEntProp(ent, Prop_Send, "m_iClip1") <= 0) return ITEM_KIND_NONE;
+		strcopy(weaponGive, sizeof(weaponGive), "weapon_chainsaw");
+		priority = 24;
+		return ITEM_KIND_T3_SECONDARY;
 	}
 
 	// Slot 3: Medkits / Defibs / Upgrade Packs
@@ -564,29 +831,36 @@ Action Scavenge_Timer_Scan(Handle timer)
 
 	bool anyNeedSlot2 = false, anyNeedSlot3 = false, anyNeedSlot4 = false;
 	bool anyNeedLaser = false, anyNeedUpgAmmo = false, anyNeedSlot0 = false;
+	bool anyNeedT3Prim = false, anyNeedT3Sec = false, anyNeedAmmoPile = false;
 
 	for (int bot = 1; bot <= MaxClients; bot++)
 	{
 		if (g_bScavengeActive[bot] || now < g_fScavNextScan[bot] || !Scavenge_IsEligibleBot(bot)) continue;
 
-		bool n2 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT2);
-		bool n3 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT3);
-		bool n4 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT4);
-		bool nL = Scavenge_BotNeedsKind(bot, ITEM_KIND_LASER);
-		bool nA = Scavenge_BotNeedsKind(bot, ITEM_KIND_UPG_AMMO);
-		bool n0 = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT0);
-		if (!n2 && !n3 && !n4 && !nL && !nA && !n0) continue;
+		bool n2   = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT2);
+		bool n3   = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT3);
+		bool n4   = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT4);
+		bool nL   = Scavenge_BotNeedsKind(bot, ITEM_KIND_LASER);
+		bool nA   = Scavenge_BotNeedsKind(bot, ITEM_KIND_UPG_AMMO);
+		bool n0   = Scavenge_BotNeedsKind(bot, ITEM_KIND_SLOT0);
+		bool nT3P = Scavenge_BotNeedsKind(bot, ITEM_KIND_T3_PRIMARY);
+		bool nT3S = Scavenge_BotNeedsKind(bot, ITEM_KIND_T3_SECONDARY);
+		bool nAmp = Scavenge_BotNeedsKind(bot, ITEM_KIND_AMMO_PILE);
+		if (!n2 && !n3 && !n4 && !nL && !nA && !n0 && !nT3P && !nT3S && !nAmp) continue;
 
 		GetClientAbsOrigin(bot, eligPos[eligCount]);
 		GetClientEyePosition(bot, eligEye[eligCount]);
 		if (Scavenge_IsCombatUnsafe(bot, eligPos[eligCount], eligEye[eligCount])) continue;
 
-		if (n2) anyNeedSlot2   = true;
-		if (n3) anyNeedSlot3   = true;
-		if (n4) anyNeedSlot4   = true;
-		if (nL) anyNeedLaser   = true;
-		if (nA) anyNeedUpgAmmo = true;
-		if (n0) anyNeedSlot0   = true;
+		if (n2)   anyNeedSlot2    = true;
+		if (n3)   anyNeedSlot3    = true;
+		if (n4)   anyNeedSlot4    = true;
+		if (nL)   anyNeedLaser    = true;
+		if (nA)   anyNeedUpgAmmo  = true;
+		if (n0)   anyNeedSlot0    = true;
+		if (nT3P) anyNeedT3Prim   = true;
+		if (nT3S) anyNeedT3Sec    = true;
+		if (nAmp) anyNeedAmmoPile = true;
 
 		eligBots[eligCount]      = bot;
 		eligInEndSafe[eligCount] = L4D_IsInLastCheckpoint(bot);
@@ -601,6 +875,10 @@ Action Scavenge_Timer_Scan(Handle timer)
 	int candCount = 0;
 	float nearRangeSqr = (g_fScavRange + 100.0) * (g_fScavRange + 100.0);
 
+	if (anyNeedAmmoPile)
+	{
+		Scavenge_CollectByClass("weapon_ammo_spawn", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
 	if (anyNeedLaser)
 	{
 		Scavenge_CollectByClass("upgrade_laser_sight", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
@@ -610,9 +888,26 @@ Action Scavenge_Timer_Scan(Handle timer)
 		Scavenge_CollectByClass("upgrade_ammo_incendiary", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
 		Scavenge_CollectByClass("upgrade_ammo_explosive",  now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
 	}
-	if (anyNeedSlot2 || anyNeedSlot3 || anyNeedSlot4 || anyNeedSlot0)
+	if (anyNeedSlot2 || anyNeedSlot3 || anyNeedSlot4 || anyNeedSlot0 || anyNeedT3Prim || anyNeedT3Sec)
 	{
 		Scavenge_CollectByClass("weapon_spawn", now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedT3Prim)
+	{
+		static const char sT3Prim[][36] = {
+			"weapon_rifle_m60_spawn",        "weapon_rifle_m60",
+			"weapon_grenade_launcher_spawn", "weapon_grenade_launcher"
+		};
+		for (int i = 0; i < sizeof(sT3Prim); i++)
+			Scavenge_CollectByClass(sT3Prim[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
+	}
+	if (anyNeedT3Sec)
+	{
+		static const char sT3Sec[][32] = {
+			"weapon_chainsaw_spawn", "weapon_chainsaw"
+		};
+		for (int i = 0; i < sizeof(sT3Sec); i++)
+			Scavenge_CollectByClass(sT3Sec[i], now, nearRangeSqr, eligPos, eligCount, candEnts, candKinds, candPrio, candMaxClaims, candPos, candCount);
 	}
 	if (anyNeedSlot3)
 	{
@@ -714,6 +1009,9 @@ Action Scavenge_Timer_Scan(Handle timer)
 			// Multi-height LOS: blocks on closed saferoom doors & solid walls, passes over table edges/shelves!
 			if (!Scavenge_CanSeeItem(bot, eligEye[b], ent, candPos[c])) continue;
 
+			// Polite human-priority yield for T3 rare weapons (M60 / Grenade Launcher / Chainsaw): let humans take first!
+			if (Scavenge_IsT3YieldingToHuman(ent, candKinds[c], candPos[c], now)) continue;
+
 			float distXY = BotAI_GetDistXY(eligPos[b], candPos[c]);
 			float travelDist = dist3D;
 
@@ -739,7 +1037,14 @@ Action Scavenge_Timer_Scan(Handle timer)
 				movePos[2] = navCenter[2];
 			}
 
-			float score = float(candPrio[c]) * 14.0 - travelDist;
+			int effPrio = candPrio[c];
+			if (candKinds[c] == ITEM_KIND_AMMO_PILE)
+			{
+				int ammoBonus = 0;
+				Scavenge_BotNeedsAmmoPile(bot, ammoBonus);
+				effPrio += ammoBonus;
+			}
+			float score = float(effPrio) * 14.0 - travelDist;
 			if (distXY <= g_fScavPickupDist && dz <= 90.0) score += 220.0; // Bonus for items right at arm's reach!
 
 			if (score > bestScore)
@@ -872,6 +1177,14 @@ Action Scavenge_Timer_Monitor(Handle timer)
 		}
 		else itemPos = g_fScavTargetPos[bot];
 
+		// If a human approaches this T3 weapon while bot is en route, politely yield immediately!
+		if (Scavenge_IsT3YieldingToHuman(ent, kind, itemPos, now))
+		{
+			g_fScavNextScan[bot] = now + 1.0;
+			Scavenge_ClearBot(bot, true);
+			continue;
+		}
+
 		float distXY = BotAI_GetDistXY(botPos, itemPos);
 		float dz     = FloatAbs(itemPos[2] - botPos[2]);
 
@@ -894,6 +1207,38 @@ Action Scavenge_Timer_Monitor(Handle timer)
 void Scavenge_DoPickup(int bot, int ent, const char[] cls, int kind, const char[] weaponGive)
 {
 	if (!Scavenge_BotNeedsKind(bot, kind, ent)) return;
+
+	if (kind == ITEM_KIND_AMMO_PILE)
+	{
+		int entRef = EntIndexToEntRef(ent);
+		AcceptEntityInput(ent, "Use", bot, bot);
+
+		int primary = GetPlayerWeaponSlot(bot, 0);
+		if (primary > MaxClients && IsValidEntity(primary))
+		{
+			char pCls[40];
+			GetEntityClassname(primary, pCls, sizeof(pCls));
+			if (strcmp(pCls, "weapon_rifle_m60") == 0)
+			{
+				// Refill M60 back to vanilla 150-round clip (keep reserve 0 so it preserves vanilla 150-round behavior!)
+				if (HasEntProp(primary, Prop_Send, "m_iClip1") && GetEntProp(primary, Prop_Send, "m_iClip1") < 150)
+				{
+					SetEntProp(primary, Prop_Send, "m_iClip1", 150);
+					EmitGameSoundToAll("Player.PickupWeapon", bot);
+				}
+				L4D_SetReserveAmmo(bot, primary, 0);
+
+				// If bot had switched to secondary while M60 was empty, switch cleanly back to the refilled M60!
+				if (GetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon") != primary)
+				{
+					FakeClientCommand(bot, "use weapon_rifle_m60");
+				}
+			}
+		}
+
+		Scavenge_AddBL(bot, entRef, 10.0);
+		return;
+	}
 
 	if (kind == ITEM_KIND_LASER)
 	{
@@ -927,12 +1272,40 @@ void Scavenge_DoPickup(int bot, int ent, const char[] cls, int kind, const char[
 	bool isGenericSpawn = (strcmp(cls, "weapon_spawn") == 0);
 	bool isSpawn        = (isGenericSpawn || StrContains(cls, "_spawn", false) != -1);
 
-	// Step 1: Try native engine Use first (updates spawner counts, fires spawner_give_item, clears item hint glows cleanly!)
+	// Step 1: Try native engine Use first (updates spawner counts, fires spawner_give_item, swaps old weapon cleanly!)
 	AcceptEntityInput(ent, "Use", bot, bot);
 
-	// Step 2: Fallback if native Use did not fill the slot
+	// Step 2: Fallback if native Use did not fill/replace the slot
 	if (IsValidEntity(ent) && Scavenge_BotNeedsKind(bot, kind, ent))
 	{
+		// Safely drop existing weapon in target slot before equipping/giving a T3 upgrade so it never duplicates slots!
+		if (kind == ITEM_KIND_T3_PRIMARY)
+		{
+			int oldPrim = GetPlayerWeaponSlot(bot, 0);
+			if (oldPrim > MaxClients && IsValidEntity(oldPrim))
+			{
+				char oldCls[40];
+				GetEntityClassname(oldPrim, oldCls, sizeof(oldCls));
+				if (strcmp(oldCls, "weapon_rifle_m60") == 0 && HasEntProp(oldPrim, Prop_Send, "m_iClip1") && GetEntProp(oldPrim, Prop_Send, "m_iClip1") <= 0)
+				{
+					RemovePlayerItem(bot, oldPrim);
+					RemoveEntity(oldPrim);
+				}
+				else
+				{
+					SDKHooks_DropWeapon(bot, oldPrim);
+				}
+			}
+		}
+		else if (kind == ITEM_KIND_T3_SECONDARY)
+		{
+			int oldSec = GetPlayerWeaponSlot(bot, 1);
+			if (oldSec > MaxClients && IsValidEntity(oldSec))
+			{
+				SDKHooks_DropWeapon(bot, oldSec);
+			}
+		}
+
 		if (!isSpawn)
 		{
 			if (!HasEntProp(ent, Prop_Send, "m_hOwnerEntity") || GetEntPropEnt(ent, Prop_Send, "m_hOwnerEntity") == -1)
@@ -957,7 +1330,28 @@ void Scavenge_DoPickup(int bot, int ent, const char[] cls, int kind, const char[
 		}
 	}
 
-	// Keep holding previous weapon cleanly via `use` (avoids raw m_hActiveWeapon deploy animation glitches)
+	// Ensure newly picked-up M60 preserves vanilla 150-round behavior (0 reserve) and equip new T3 primary cleanly
+	if (kind == ITEM_KIND_T3_PRIMARY)
+	{
+		int newPrim = GetPlayerWeaponSlot(bot, 0);
+		if (newPrim > MaxClients && IsValidEntity(newPrim))
+		{
+			char newCls[40];
+			GetEntityClassname(newPrim, newCls, sizeof(newCls));
+			if (strcmp(newCls, "weapon_rifle_m60") == 0)
+			{
+				if (isSpawn && HasEntProp(newPrim, Prop_Send, "m_iClip1") && GetEntProp(newPrim, Prop_Send, "m_iClip1") <= 0)
+				{
+					SetEntProp(newPrim, Prop_Send, "m_iClip1", 150);
+				}
+				L4D_SetReserveAmmo(bot, newPrim, 0);
+			}
+			FakeClientCommand(bot, "use %s", newCls);
+		}
+		return;
+	}
+
+	// Keep holding previous weapon cleanly via `use` (avoids raw m_hActiveWeapon deploy animation glitches & keeps chainsaw holstered until close!)
 	if (kind != ITEM_KIND_SLOT0 && prevWeapon > MaxClients && IsValidEntity(prevWeapon)
 		&& GetEntPropEnt(prevWeapon, Prop_Send, "m_hOwnerEntity") == bot
 		&& GetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon") != prevWeapon)

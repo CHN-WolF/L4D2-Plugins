@@ -22,6 +22,7 @@ ConVar g_hCbtDeadstop;
 ConVar g_hCbtAimSway;
 ConVar g_hCbtUnlimitedAmmo;
 ConVar g_hCbtKeepPrimary;
+ConVar g_hCbtM60NoDrop;
 ConVar g_hCbtTankKite;
 ConVar g_hCbtTankSafeDist;
 
@@ -54,6 +55,8 @@ int   g_iCbtDeadstop = 65;
 float g_fCbtAimSway = 1.1;
 bool  g_bCbtUnlimitedAmmo = true;
 bool  g_bCbtKeepPrimary = true;
+bool  g_bCbtM60NoDrop = true;
+bool  g_bCbtExternalM60Patch = false;
 bool  g_bCbtTankKite = true;
 float g_fCbtTankSafeDist = 460.0;
 
@@ -79,6 +82,9 @@ float g_fCbtTankKiteFlipAt[MAXPLAYERS + 1];
 float g_fCbtNextKiteUpdate[MAXPLAYERS + 1];
 float g_fCbtKiteMoveDir[MAXPLAYERS + 1][2];
 bool  g_bCbtKiteActive[MAXPLAYERS + 1];
+bool  g_bCbtM60LastShotPending[MAXPLAYERS + 1];
+int   g_iCbtM60LastShotRef[MAXPLAYERS + 1];
+float g_fCbtM60SwapCD[MAXPLAYERS + 1];
 
 Handle g_hCbtScanTimer = null;
 
@@ -104,6 +110,7 @@ void Combat_Init()
 	g_hCbtAimSway       = CreateConVar("l4d2_bot_ai_combat_aim_sway", "1.1", "[拟人战斗] 拟人轻微手持准星晃动幅度(度，0=无晃动)", FCVAR_NOTIFY, true, 0.0, true, 4.0);
 	g_hCbtUnlimitedAmmo = CreateConVar("l4d2_bot_ai_unlimited_ammo", "1", "[武器增强] 0=关闭, 1=电脑主武器无限备弹(替代l4d2_sb_fix)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hCbtKeepPrimary   = CreateConVar("l4d2_bot_ai_keep_primary", "1", "[武器增强] 0=关闭, 1=电脑主武器有子弹时不乱切手枪(不限制近战与补给)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hCbtM60NoDrop     = CreateConVar("l4d2_bot_ai_m60_no_drop", "1", "[武器增强] 0=关闭, 1=电脑持有M60打完150发不丢枪，空弹自动切副武器并在遇到子弹堆时补满150发", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hCbtTankKite      = CreateConVar("l4d2_bot_ai_combat_tank_kite", "1", "[Tank对抗] 0=关闭, 1=遇到Tank保持安全距离、边打边退并绕障迂回风筝", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hCbtTankSafeDist  = CreateConVar("l4d2_bot_ai_combat_tank_safe_dist", "460.0", "[Tank对抗] 与Tank保持的最小安全距离(低于此距离主动边打边退/迂回)", FCVAR_NOTIFY, true, 250.0, true, 800.0);
 
@@ -127,6 +134,7 @@ void Combat_Init()
 	g_hCbtAimSway.AddChangeHook(Combat_OnCvarChanged);
 	g_hCbtUnlimitedAmmo.AddChangeHook(Combat_OnCvarChanged);
 	g_hCbtKeepPrimary.AddChangeHook(Combat_OnCvarChanged);
+	g_hCbtM60NoDrop.AddChangeHook(Combat_OnCvarChanged);
 	g_hCbtTankKite.AddChangeHook(Combat_OnCvarChanged);
 	g_hCbtTankSafeDist.AddChangeHook(Combat_OnCvarChanged);
 
@@ -138,7 +146,18 @@ void Combat_Init()
 	g_hAmmoSniper   = FindConVar("ammo_sniperrifle_max");
 	g_hAmmoGL       = FindConVar("ammo_grenadelauncher_max");
 
+	Combat_RefreshExternalPatches();
 	HookEvent("weapon_reload", Combat_Event_WeaponReload, EventHookMode_Post);
+}
+
+void Combat_RefreshExternalPatches()
+{
+	g_bCbtExternalM60Patch = (FindConVar("l4d2_M60_nodrop_ammopile_patch") != null);
+}
+
+bool Combat_IsUnlimitedAmmoEnabled()
+{
+	return g_bCbtUnlimitedAmmo;
 }
 
 void Combat_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -172,8 +191,10 @@ void Combat_RefreshCvars()
 	g_fCbtAimSway       = g_hCbtAimSway.FloatValue;
 	g_bCbtUnlimitedAmmo = g_hCbtUnlimitedAmmo.BoolValue;
 	g_bCbtKeepPrimary   = g_hCbtKeepPrimary.BoolValue;
+	g_bCbtM60NoDrop     = g_hCbtM60NoDrop.BoolValue;
 	g_bCbtTankKite      = g_hCbtTankKite.BoolValue;
 	g_fCbtTankSafeDist  = g_hCbtTankSafeDist.FloatValue;
+	Combat_RefreshExternalPatches();
 }
 
 void Combat_StartTimer()
@@ -220,9 +241,12 @@ void Combat_ClearBot(int bot)
 	g_iCbtTankKiteSide[bot]    = (bot % 2 == 0) ? 1 : -1;
 	g_fCbtTankKiteFlipAt[bot]  = 0.0;
 	g_fCbtNextKiteUpdate[bot]  = 0.0;
-	g_bCbtKiteActive[bot]      = false;
-	g_fCbtKiteMoveDir[bot][0]  = 0.0;
-	g_fCbtKiteMoveDir[bot][1]  = 0.0;
+	g_bCbtKiteActive[bot]        = false;
+	g_fCbtKiteMoveDir[bot][0]    = 0.0;
+	g_fCbtKiteMoveDir[bot][1]    = 0.0;
+	g_bCbtM60LastShotPending[bot]= false;
+	g_iCbtM60LastShotRef[bot]    = INVALID_ENT_REFERENCE;
+	g_fCbtM60SwapCD[bot]         = 0.0;
 }
 
 void Combat_OnTakeDamagePost(int victim, int attacker, float damage)
@@ -273,13 +297,167 @@ void Combat_Event_WeaponReload(Event event, const char[] name, bool dontBroadcas
 	}
 }
 
-// ---- Keep Primary Weapon (Replaces sb_fix_dont_switch_secondary) ----
+// ---- M60 No-Drop (150-Round Vanilla Preserve + Empty Auto-Switch to Secondary) ----
+void Combat_SwitchBotToSecondary(int client)
+{
+	if (!BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client)) return;
+
+	float now = GetGameTime();
+	if (now < g_fCbtM60SwapCD[client]) return;
+
+	int sec = GetPlayerWeaponSlot(client, 1);
+	if (sec <= MaxClients || !IsValidEntity(sec)) return;
+	if (GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon") == sec) return;
+
+	char secCls[48];
+	if (GetEntityClassname(sec, secCls, sizeof(secCls)) && secCls[0] != '\0')
+	{
+		g_fCbtM60SwapCD[client] = now + 0.35;
+		FakeClientCommand(client, "use %s", secCls);
+	}
+}
+
+void Combat_FinalizeM60LastShot(int client, bool fromFireEvent)
+{
+	if (client <= 0 || client > MaxClients || !g_bCbtM60LastShotPending[client]) return;
+
+	int wpn = EntRefToEntIndex(g_iCbtM60LastShotRef[client]);
+	g_bCbtM60LastShotPending[client] = false;
+	g_iCbtM60LastShotRef[client]     = INVALID_ENT_REFERENCE;
+
+	if (wpn == INVALID_ENT_REFERENCE || !IsValidEntity(wpn) || !HasEntProp(wpn, Prop_Send, "m_iClip1"))
+	{
+		return;
+	}
+
+	int clip = GetEntProp(wpn, Prop_Send, "m_iClip1");
+	if (clip == 1)
+	{
+		// Real 150th round just fired (2 -> 1 bypassed CRifle_M60::PrimaryAttack auto-drop & SUB_Remove):
+		// finalize clip cleanly to 0, keep reserve 0, and switch bot to secondary until next ammo pile!
+		SetEntProp(wpn, Prop_Send, "m_iClip1", 0);
+		if (BotAI_IsAliveBot(client))
+		{
+			L4D_SetReserveAmmo(client, wpn, 0);
+			Combat_SwitchBotToSecondary(client);
+		}
+	}
+	else if (!fromFireEvent && clip == 2)
+	{
+		// Shot did not fire this tick (stumbled/interrupted) -> restore original 1 round without creating phantom ammo!
+		SetEntProp(wpn, Prop_Send, "m_iClip1", 1);
+	}
+}
+
+void Combat_Frame_FinalizeM60LastShot(int userid)
+{
+	int client = GetClientOfUserId(userid);
+	if (client > 0)
+	{
+		Combat_FinalizeM60LastShot(client, false);
+	}
+}
+
+void Combat_OnBotWeaponFire(int client)
+{
+	if (!g_bCbtM60NoDrop || !BotAI_IsAliveBot(client)) return;
+
+	if (g_bCbtM60LastShotPending[client])
+	{
+		Combat_FinalizeM60LastShot(client, true);
+		return;
+	}
+
+	// When an external M60 patch (e.g. l4d2_M60_nodrop_ammopile_patch) prevents dropping at 0,
+	// immediately switch bot to secondary once the 150th round empties the clip.
+	int primary = GetPlayerWeaponSlot(client, 0);
+	if (primary > MaxClients && IsValidEntity(primary) && GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon") == primary)
+	{
+		char cls[40];
+		GetEntityClassname(primary, cls, sizeof(cls));
+		if (strcmp(cls, "weapon_rifle_m60") == 0)
+		{
+			int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+			if (clip <= 0)
+			{
+				L4D_SetReserveAmmo(client, primary, 0);
+				Combat_SwitchBotToSecondary(client);
+			}
+		}
+	}
+}
+
+bool Combat_GuardBotM60(int client, int &buttons)
+{
+	if (!g_bCbtM60NoDrop || !BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client))
+		return false;
+
+	int primary = GetPlayerWeaponSlot(client, 0);
+	if (primary <= MaxClients || !IsValidEntity(primary)) return false;
+	if (GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon") != primary) return false;
+
+	char cls[40];
+	GetEntityClassname(primary, cls, sizeof(cls));
+	if (strcmp(cls, "weapon_rifle_m60") != 0) return false;
+
+	int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+	if (clip <= 0)
+	{
+		Combat_SwitchBotToSecondary(client);
+		if ((buttons & (IN_ATTACK | IN_RELOAD)) != 0)
+		{
+			buttons &= ~(IN_ATTACK | IN_RELOAD);
+			return true;
+		}
+		return false;
+	}
+
+	// Standalone zero-gamedata no-drop guard when no external M60 patch plugin is loaded:
+	// Temporarily bump 1 -> 2 right before the 150th shot fires so CRifle_M60::PrimaryAttack decrements 2 -> 1 != 0
+	// (bypassing Weapon_Drop + SUB_Remove), then Combat_OnBotWeaponFire/RequestFrame finalizes clip to 0!
+	if (!g_bCbtExternalM60Patch && clip == 1 && (buttons & IN_ATTACK) != 0 && !g_bCbtM60LastShotPending[client])
+	{
+		float now = GetGameTime();
+		float nextPrimary = HasEntProp(primary, Prop_Send, "m_flNextPrimaryAttack") ? GetEntPropFloat(primary, Prop_Send, "m_flNextPrimaryAttack") : 0.0;
+		float nextAtk     = HasEntProp(client, Prop_Send, "m_flNextAttack") ? GetEntPropFloat(client, Prop_Send, "m_flNextAttack") : 0.0;
+		if (now >= nextPrimary && now >= nextAtk)
+		{
+			SetEntProp(primary, Prop_Send, "m_iClip1", 2);
+			g_bCbtM60LastShotPending[client] = true;
+			g_iCbtM60LastShotRef[client]     = EntIndexToEntRef(primary);
+			RequestFrame(Combat_Frame_FinalizeM60LastShot, GetClientUserId(client));
+		}
+	}
+
+	return false;
+}
+
+// ---- Keep Primary Weapon (Replaces sb_fix_dont_switch_secondary) & Empty-M60 Guard ----
 Action Combat_OnWeaponCanSwitchTo(int client, int weapon)
 {
-	if (!g_bCbtKeepPrimary || !BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client))
+	if (!BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client))
 		return Plugin_Continue;
 
 	if (weapon <= MaxClients || !IsValidEntity(weapon)) return Plugin_Continue;
+
+	// Never let native AI pull out an empty (0-round) M60 while bot has a usable secondary weapon
+	if (g_bCbtM60NoDrop && weapon == GetPlayerWeaponSlot(client, 0))
+	{
+		char pCls[48];
+		GetEntityClassname(weapon, pCls, sizeof(pCls));
+		if (strcmp(pCls, "weapon_rifle_m60") == 0)
+		{
+			int clip = HasEntProp(weapon, Prop_Send, "m_iClip1") ? GetEntProp(weapon, Prop_Send, "m_iClip1") : 0;
+			int sec  = GetPlayerWeaponSlot(client, 1);
+			if (clip <= 0 && sec > MaxClients && IsValidEntity(sec))
+			{
+				return Plugin_Handled;
+			}
+		}
+		return Plugin_Continue;
+	}
+
+	if (!g_bCbtKeepPrimary) return Plugin_Continue;
 	if (weapon != GetPlayerWeaponSlot(client, 1)) return Plugin_Continue;
 
 	char cls[48];
@@ -307,6 +485,11 @@ Action Combat_OnWeaponCanSwitchTo(int client, int weapon)
 	}
 
 	int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+	if (strcmp(pCls, "weapon_rifle_m60") == 0)
+	{
+		return (clip > 0) ? Plugin_Handled : Plugin_Continue;
+	}
+
 	int reserve = L4D_GetReserveAmmo(client, primary);
 	if (clip > 0 || reserve > 0)
 	{
@@ -452,6 +635,14 @@ bool Combat_ApplyStaggeredReload(int client, int &buttons)
 
 	// Already reloading -> do not interfere
 	if (HasEntProp(activeWpn, Prop_Send, "m_bInReload") && GetEntProp(activeWpn, Prop_Send, "m_bInReload") != 0)
+	{
+		return false;
+	}
+
+	// M60 cannot reload from reserve -> never claim a reload turn for M60
+	char rCls[40];
+	GetEntityClassname(activeWpn, rCls, sizeof(rCls));
+	if (strcmp(rCls, "weapon_rifle_m60") == 0)
 	{
 		return false;
 	}
