@@ -692,7 +692,7 @@ Action Formation_Timer_SpotSI(Handle timer)
 	return Plugin_Continue;
 }
 
-// ---- Pin Rescue Corner-Sprint ----
+// ---- Pin Rescue (Gun-First + Smoker Tongue Cut; Only Chase If No Sight Line To Attacker Or Tongue!) ----
 void Formation_Event_Pinned(Event event, const char[] name, bool dontBroadcast)
 {
 	if (!g_bFormPinRescue) return;
@@ -700,7 +700,53 @@ void Formation_Event_Pinned(Event event, const char[] name, bool dontBroadcast)
 	DataPack dp = new DataPack();
 	dp.WriteCell(event.GetInt("victim"));
 	dp.WriteCell(event.GetInt("userid"));
-	CreateTimer(0.15, Formation_Timer_StartPinRescue, dp, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
+	CreateTimer(0.05, Formation_Timer_StartPinRescue, dp, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
+}
+
+bool Formation_BotHasGunForPinRescue(int bot)
+{
+	int primary = GetPlayerWeaponSlot(bot, 0);
+	if (primary > MaxClients && IsValidEntity(primary))
+	{
+		int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+		if (clip > 0 || L4D_GetReserveAmmo(bot, primary) > 0) return true;
+	}
+	int sec = GetPlayerWeaponSlot(bot, 1);
+	if (sec > MaxClients && IsValidEntity(sec))
+	{
+		char cls[40];
+		GetEntityClassname(sec, cls, sizeof(cls));
+		if (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0) return true;
+	}
+	return false;
+}
+
+void Formation_ComputePinFlankGoal(int attacker, const float attackerPos[3], const float victimPos[3], float outGoal[3])
+{
+	int zClass = GetEntProp(attacker, Prop_Send, "m_zombieClass");
+	if (zClass == ZOMBIE_SMOKER)
+	{
+		// For a Smoker hiding behind cover: flank toward the midpoint/Smoker side to open gunfire LOS quickly
+		// instead of blindly chasing behind the dragged victim!
+		float midPos[3];
+		midPos[0] = victimPos[0] * 0.40 + attackerPos[0] * 0.60;
+		midPos[1] = victimPos[1] * 0.40 + attackerPos[1] * 0.60;
+		midPos[2] = victimPos[2] * 0.40 + attackerPos[2] * 0.60;
+
+		Address midArea = L4D_GetNearestNavArea(midPos, 140.0, false, false, false, TEAM_SURVIVOR);
+		if (midArea != Address_Null && !L4D_NavArea_IsBlocked(midArea, TEAM_SURVIVOR, false))
+		{
+			L4D_GetNavAreaCenter(midArea, outGoal);
+			return;
+		}
+		Address atkArea = L4D_GetNearestNavArea(attackerPos, 120.0, false, false, false, TEAM_SURVIVOR);
+		if (atkArea != Address_Null && !L4D_NavArea_IsBlocked(atkArea, TEAM_SURVIVOR, false))
+		{
+			L4D_GetNavAreaCenter(atkArea, outGoal);
+			return;
+		}
+	}
+	outGoal = victimPos;
 }
 
 Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
@@ -714,9 +760,10 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 	if (attacker <= 0 || attacker > MaxClients || !IsClientInGame(attacker) || GetClientTeam(attacker) != TEAM_INFECTED || !IsPlayerAlive(attacker))
 		return Plugin_Stop;
 
-	float victimPos[3], attackerEye[3], botPos[3], botEye[3];
+	int zClass = GetEntProp(attacker, Prop_Send, "m_zombieClass");
+	float victimPos[3], attackerPos[3], botPos[3], botEye[3], dummyAim[3];
 	GetClientAbsOrigin(victim, victimPos);
-	GetClientEyePosition(attacker, attackerEye);
+	GetClientAbsOrigin(attacker, attackerPos);
 	float now = GetGameTime();
 
 	for (int bot = 1; bot <= MaxClients; bot++)
@@ -727,7 +774,9 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 
 		GetClientAbsOrigin(bot, botPos);
 		float newDist = GetVectorDistance(botPos, victimPos);
-		if (newDist > g_fFormPinRange) continue;
+		float atkDist = GetVectorDistance(botPos, attackerPos);
+		float minDist = (newDist < atkDist) ? newDist : atkDist;
+		if (minDist > g_fFormPinRange) continue;
 
 		// Multi-pin protection: if this bot is ALREADY rescuing another closer still-pinned teammate, don't yank it away!
 		if (g_bFormationRescuing[bot] && g_iFormRescueVictim[bot] != victim)
@@ -759,15 +808,23 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 		g_fFormRescueLastCmd[bot]  = now;
 
 		GetClientEyePosition(bot, botEye);
-		if (BotAI_HasSightLOS(bot, botEye, attackerEye, attacker))
+		bool inShoveReach = (newDist <= 92.0 && (zClass == ZOMBIE_SMOKER || zClass == ZOMBIE_HUNTER || zClass == ZOMBIE_JOCKEY));
+		bool hasGun       = Formation_BotHasGunForPinRescue(bot);
+		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim));
+		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim));
+
+		if (inShoveReach || canShootAtk || canCutTongue)
 		{
+			// Already in shove reach OR has clean gunfire LOS to attacker/tongue -> DO NOT chase victim!
 			g_bFormRescueMoving[bot] = false;
-			// Smooth combat module immediately locks onto TGT_PIN_SI with top priority!
+			L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
 		}
 		else
 		{
+			float moveGoal[3];
+			Formation_ComputePinFlankGoal(attacker, attackerPos, victimPos, moveGoal);
 			g_bFormRescueMoving[bot] = true;
-			L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, victimPos);
+			L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, moveGoal);
 		}
 	}
 
@@ -798,7 +855,7 @@ Action Formation_Timer_MonitorRescue(Handle timer)
 	if (!g_bFormPinRescue) return Plugin_Continue;
 
 	float now = GetGameTime();
-	float botEye[3], attackerEye[3], victimPos[3];
+	float botPos[3], botEye[3], attackerPos[3], victimPos[3], dummyAim[3];
 
 	for (int bot = 1; bot <= MaxClients; bot++)
 	{
@@ -822,11 +879,19 @@ Action Formation_Timer_MonitorRescue(Handle timer)
 			continue;
 		}
 
+		GetClientAbsOrigin(bot, botPos);
 		GetClientEyePosition(bot, botEye);
-		GetClientEyePosition(attacker, attackerEye);
+		GetClientAbsOrigin(attacker, attackerPos);
 		GetClientAbsOrigin(victim, victimPos);
 
-		if (BotAI_HasSightLOS(bot, botEye, attackerEye, attacker))
+		int zClass = GetEntProp(attacker, Prop_Send, "m_zombieClass");
+		float victimDist  = GetVectorDistance(botPos, victimPos);
+		bool inShoveReach = (victimDist <= 92.0 && (zClass == ZOMBIE_SMOKER || zClass == ZOMBIE_HUNTER || zClass == ZOMBIE_JOCKEY));
+		bool hasGun       = Formation_BotHasGunForPinRescue(bot);
+		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim));
+		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim));
+
+		if (inShoveReach || canShootAtk || canCutTongue)
 		{
 			if (g_bFormRescueMoving[bot])
 			{
@@ -837,9 +902,11 @@ Action Formation_Timer_MonitorRescue(Handle timer)
 		}
 		else if (!g_bFormRescueMoving[bot] || (now - g_fFormRescueLastCmd[bot]) >= 0.6)
 		{
+			float moveGoal[3];
+			Formation_ComputePinFlankGoal(attacker, attackerPos, victimPos, moveGoal);
 			g_bFormRescueMoving[bot]  = true;
 			g_fFormRescueLastCmd[bot] = now;
-			L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, victimPos);
+			L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, moveGoal);
 		}
 	}
 
@@ -1139,6 +1206,16 @@ void Formation_GetSector(int mode, int slotIdx, int slotTotal, float &posOff, fl
 	posOff   = BotAI_NormalizeAngle(100.0 + t * 160.0);
 	watchOff = BotAI_NormalizeAngle(85.0 + t * 190.0);
 	FormatEx(name, sizeof(name), "外圈防区#%d", slotIdx + 1);
+}
+
+// Returns true if this bot is assigned to cover the squad's rear (6 o'clock / back flank)
+bool Formation_IsRearGuardBot(int bot)
+{
+	if (bot <= 0 || bot > MaxClients || g_iFormSlotTotal[bot] <= 0) return false;
+	float posOff, watchOff, dScale;
+	char dummy[28];
+	Formation_GetSector(g_iFormMode, g_iFormSlotIdx[bot], g_iFormSlotTotal[bot], posOff, watchOff, dScale, dummy);
+	return (FloatAbs(posOff) >= 120.0 || FloatAbs(watchOff) >= 120.0);
 }
 
 // Keeps formation slots at least 120u clear of any active / recently used ladder exit so teammates climbing up are never blocked!
@@ -1974,7 +2051,7 @@ Action Formation_Timer_Update(Handle timer)
 		g_bEndZoneEntering[bot]  = false;
 		g_bEndDoorYielding[bot]  = false;
 
-		if (!BotAI_IsAliveBot(bot) || g_bFormationRescuing[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot])
+		if (!BotAI_IsAliveBot(bot) || g_bFormationRescuing[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot])
 		{
 			g_bFormFollowing[bot] = false;
 			g_bElevClimbing[bot]  = false;
@@ -2267,7 +2344,16 @@ Action Formation_Timer_Update(Handle timer)
 		float distToSlot = GetVectorDistance(botPos, slotPos);
 
 		float sweep = Sine(now * 0.85 + float(bot) * 1.7) * 20.0;
-		g_fFormWatchYaw[bot] = BotAI_NormalizeAngle(headingYaw + watchOff + sweep);
+		bool postTrigAlert = (g_bHordeActive || now < g_fPostTriggerAlertUntil);
+		if (postTrigAlert && (FloatAbs(posOff) >= 120.0 || FloatAbs(watchOff) >= 120.0))
+		{
+			// During post-trigger / horde escape, rear-guard bot watches 6 o'clock (behind squad's travel path!)
+			g_fFormWatchYaw[bot] = BotAI_NormalizeAngle(headingYaw + 180.0 + sweep * 1.4);
+		}
+		else
+		{
+			g_fFormWatchYaw[bot] = BotAI_NormalizeAngle(headingYaw + watchOff + sweep);
+		}
 
 		if (guardingVIP && distToLeader <= 500.0 && !elevationSplit)
 		{
@@ -2672,7 +2758,7 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 
 	if (g_bFormStrafeSlot[client])
 	{
-		if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || BotAI_IsHigherPriorityThanFormation(client) || !BotAI_IsAliveBot(client))
+		if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || g_bCombatChargingDodge[client] || BotAI_IsHigherPriorityThanFormation(client) || !BotAI_IsAliveBot(client))
 		{
 			g_bFormStrafeSlot[client] = false;
 		}

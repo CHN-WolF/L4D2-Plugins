@@ -104,6 +104,7 @@ public void OnPluginStart()
 	HookEvent("player_no_longer_it", Suite_Event_Unbiled, EventHookMode_Post);
 	HookEvent("player_death", Suite_Event_PlayerDeath, EventHookMode_Post);
 	HookEvent("create_panic_event", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
+	HookEventEx("finale_start", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
 	HookEvent("weapon_fire", Suite_Event_WeaponFire, EventHookMode_Post);
 	HookEvent("tank_spawn", Suite_Event_TankSpawn, EventHookMode_PostNoCopy);
 	HookEvent("tank_killed", Suite_Event_TankKilled, EventHookMode_PostNoCopy);
@@ -147,6 +148,7 @@ public void OnMapStart()
 {
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
+	g_fPostTriggerAlertUntil = 0.0;
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
@@ -212,6 +214,7 @@ void Suite_Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
+	g_fPostTriggerAlertUntil = 0.0;
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
@@ -327,16 +330,25 @@ Action Suite_Cmd_Vocalize(int client, const char[] command, int argc)
 
 public void L4D_OnMobRushStart_Post()
 {
+	float now = GetGameTime();
+	if (now + 24.0 > g_fPostTriggerAlertUntil) g_fPostTriggerAlertUntil = now + 24.0;
 	Horde_NotifyHorde(18.0);
 }
 
 public void L4D_OnSpawnMob_Post(int amount)
 {
-	if (amount >= 4) Horde_NotifyHorde(18.0);
+	if (amount >= 4)
+	{
+		float now = GetGameTime();
+		if (now + 20.0 > g_fPostTriggerAlertUntil) g_fPostTriggerAlertUntil = now + 20.0;
+		Horde_NotifyHorde(18.0);
+	}
 }
 
 void Suite_Event_PanicEvent(Event event, const char[] name, bool dontBroadcast)
 {
+	float now = GetGameTime();
+	if (now + 35.0 > g_fPostTriggerAlertUntil) g_fPostTriggerAlertUntil = now + 35.0;
 	Horde_NotifyHorde(22.0);
 }
 
@@ -371,6 +383,7 @@ void Suite_Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 
 void Suite_Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 {
+	g_fPostTriggerAlertUntil = 0.0;
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundEnd();

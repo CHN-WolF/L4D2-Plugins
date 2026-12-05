@@ -1584,7 +1584,7 @@ bool Horde_OnPlayerRunCmd_Throw(int client, int &buttons, float angles[3])
 bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float angles[3])
 {
 	if (!g_bHordeDefEnable || !g_bHordeHoldBot[client]) return false;
-	if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]) return false;
+	if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || g_bCombatChargingDodge[client] || g_bHazardEscaping[client] || g_bHordeThrowing[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]) return false;
 	if (!BotAI_IsAliveBot(client) || GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 
 	bool changed = false;

@@ -42,7 +42,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.8.3` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.8.4` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
@@ -55,9 +55,9 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `!trigger` | Everyone | Dispatches the nearest idle bot to walk over and activate the targeted or nearby switch/finale radio |
 | `!crown` | Everyone | Orders a nearby loaded shotgun bot to walk up and point-blank crown a calm Witch |
 
-#### ConVar Reference (98 ConVars)
+#### ConVar Reference (99 ConVars)
 
-##### 1.1 Human-Like Combat & Vision (`combat.inc`, 23 ConVars)
+##### 1.1 Human-Like Combat & Vision (`combat.inc`, 24 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -82,8 +82,9 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_unlimited_ammo` | `"1"` | Unlimited primary reserve ammo for bots (skips M60) |
 | `l4d2_bot_ai_keep_primary` | `"1"` | Prevent bots from switching to pistols while primary ammo remains (allows melee/supplies) |
 | `l4d2_bot_ai_m60_no_drop` | `"1"` | Keep bot M60 when 150 rounds run empty, auto-switch to secondary, and refill back to 150 at ammo piles (compatible with `l4d2_M60_nodrop_ammopile_patch`) |
-| `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance while firing and routing around obstacles |
-| `l4d2_bot_ai_combat_tank_safe_dist` | `"460.0"` | Minimum safe distance maintained from Tanks |
+| `l4d2_bot_ai_combat_charger_dodge` | `"1"` | Actively sidestep to a safe side when a Charger begins charging toward the bot |
+| `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance with shoot-retreat, emergency forward sprint, and NavMesh BFS corner escape |
+| `l4d2_bot_ai_combat_tank_safe_dist` | `"600.0"` | Minimum safe distance maintained from Tanks (auto-sprints forward at close range to avoid punches) |
 
 ##### 1.2 Escort Formation, Fireline Avoidance, Elevation & SI Marking (`formation.inc` / core, 20 ConVars)
 

@@ -579,6 +579,11 @@ void Trigger_Finish(int bot, int ent, int kind, bool alreadyFiredByUse)
 		L4D2_ItemHint_MarkSpot(bot, g_fTrigTargetPos[bot]);
 	}
 
+	// Activate post-trigger rear-guard watch & horde awareness so bots cover the squad's back while moving along the escape route!
+	float now = GetGameTime();
+	if (now + 35.0 > g_fPostTriggerAlertUntil) g_fPostTriggerAlertUntil = now + 35.0;
+	Horde_NotifyHorde(20.0);
+
 	Trigger_ClearBot(bot, true);
 }
 

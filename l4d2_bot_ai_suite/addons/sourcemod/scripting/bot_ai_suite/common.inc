@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.3"
+#define SUITE_VERSION  "1.8.4"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -32,9 +32,11 @@ native bool L4D2_ItemHint_MarkSpot(int client, const float pos[3]);
 #define TGT_COVER_CI   6
 #define TGT_SI         7
 #define TGT_COMMON     8
-#define TGT_TANK       9
-#define TGT_WITCH      10
-#define TGT_RIOT_FLANK 11
+#define TGT_TANK          9
+#define TGT_WITCH         10
+#define TGT_RIOT_FLANK    11
+#define TGT_SMOKER_TONGUE 12
+#define TGT_SHOVE_VICTIM  13
 
 // Shared cross-module runtime states (zero native overhead!)
 bool g_bHazardEscaping[MAXPLAYERS + 1];
@@ -48,9 +50,11 @@ int  g_iSpottedSICount = 0;
 int  g_iCombatTargetKind[MAXPLAYERS + 1];
 bool g_bCombatFlankingRiot[MAXPLAYERS + 1];
 bool g_bCombatKitingTank[MAXPLAYERS + 1];
+bool g_bCombatChargingDodge[MAXPLAYERS + 1];
 bool g_bPlayerBiled[MAXPLAYERS + 1];
 float g_fBotReloadClaimUntil[MAXPLAYERS + 1];
 bool g_bHordeActive = false;
+float g_fPostTriggerAlertUntil = 0.0;
 bool g_bHordeThrowing[MAXPLAYERS + 1];
 bool g_bHordeHoldBot[MAXPLAYERS + 1];
 bool g_bAvoidFireline = true;
@@ -88,6 +92,7 @@ stock void BotAI_ClearSharedClientState(int client)
 	g_iCombatTargetKind[client]       = TGT_NONE;
 	g_bCombatFlankingRiot[client]     = false;
 	g_bCombatKitingTank[client]       = false;
+	g_bCombatChargingDodge[client]    = false;
 	g_bPlayerBiled[client]            = false;
 	g_fBotReloadClaimUntil[client]    = 0.0;
 	g_bHordeThrowing[client]          = false;
@@ -498,26 +503,31 @@ stock bool BotAI_IsAnySurvivorCloseTo(const float pos[3], float distLimit)
 	return false;
 }
 
-stock bool BotAI_IsPinnedAttacker(int si)
+stock int BotAI_GetPinnedVictim(int si)
 {
-	if (si <= 0 || si > MaxClients || !IsClientInGame(si) || !IsPlayerAlive(si)) return false;
+	if (si <= 0 || si > MaxClients || !IsClientInGame(si) || !IsPlayerAlive(si)) return 0;
 
 	int v = GetEntPropEnt(si, Prop_Send, "m_pounceVictim");
-	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return v;
 
 	v = GetEntPropEnt(si, Prop_Send, "m_tongueVictim");
-	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return v;
 
 	v = GetEntPropEnt(si, Prop_Send, "m_jockeyVictim");
-	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return v;
 
 	v = GetEntPropEnt(si, Prop_Send, "m_carryVictim");
-	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return v;
 
 	v = GetEntPropEnt(si, Prop_Send, "m_pummelVictim");
-	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return true;
+	if (v > 0 && v <= MaxClients && IsClientInGame(v) && IsPlayerAlive(v)) return v;
 
-	return false;
+	return 0;
+}
+
+stock bool BotAI_IsPinnedAttacker(int si)
+{
+	return (BotAI_GetPinnedVictim(si) > 0);
 }
 
 stock bool BotAI_GetEntityAimPoint(int ent, int kind, float outPos[3])
@@ -764,7 +774,7 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 {
 	if (!g_bAvoidFireline || !BotAI_IsAliveBot(bot)) return false;
 	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]) return false;
-	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bFormationRescuing[bot]) return false;
+	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot] || g_bFormationRescuing[bot]) return false;
 
 	float now = GetGameTime();
 	if (BotAI_IsInEndSafeOrEscapeCached(bot, now)) return false;
