@@ -2780,7 +2780,7 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 		{
 			g_bFormStrafeSlot[client] = false;
 		}
-		else if (GetGameTime() >= g_fFormRecentDamage[client] && GetEntityMoveType(client) != MOVETYPE_LADDER)
+		else if (!g_bCombatSteadyStance[client] && GetGameTime() >= g_fFormRecentDamage[client] && GetEntityMoveType(client) != MOVETYPE_LADDER)
 		{
 			float botPos[3];
 			GetClientAbsOrigin(client, botPos);

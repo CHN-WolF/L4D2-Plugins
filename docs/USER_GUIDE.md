@@ -42,7 +42,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.8.5` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.9.0` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
@@ -53,7 +53,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `!buddy` | Everyone | Displays the current formation, each human player's assigned escort bots, and coverage sectors |
 | `!follow` | Everyone | Calls your assigned escort bots to immediately regroup and defend around you |
 | `!trigger` | Everyone | Dispatches the nearest idle bot to walk over and activate the targeted or nearby switch/finale radio |
-| `!crown` | Everyone | Orders a nearby loaded shotgun bot to walk up and point-blank crown a calm Witch |
+| `!crown` | Everyone | Orders a nearby loaded shotgun or sniper bot to immediately eliminate a calm Witch |
 
 #### ConVar Reference (99 ConVars)
 
@@ -80,7 +80,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_combat_boomer_safe_dist` | `"175.0"` | Distance within which bots shove instead of popping Boomers near survivors |
 | `l4d2_bot_ai_combat_deadstop_chance` | `"65"` | Human-like success chance (`0–100`) to deadstop pouncing Hunters/Jockeys |
 | `l4d2_bot_ai_unlimited_ammo` | `"1"` | Unlimited primary reserve ammo for bots (skips M60) |
-| `l4d2_bot_ai_keep_primary` | `"1"` | Prevent bots from switching to pistols while primary ammo remains (allows melee/supplies) |
+| `l4d2_bot_ai_keep_primary` | `"1"` | Allow melee/chainsaw swaps only for close-range threats (`≤125u`, no Boomer/Tank/Witch), keeping the primary weapon equipped in all other situations |
 | `l4d2_bot_ai_m60_no_drop` | `"1"` | Keep bot M60 when 150 rounds run empty, auto-switch to secondary, and refill back to 150 at ammo piles (compatible with `l4d2_M60_nodrop_ammopile_patch`) |
 | `l4d2_bot_ai_combat_charger_dodge` | `"1"` | Actively sidestep to a safe side when a Charger begins charging toward the bot |
 | `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance with continuous shoot-while-retreating, NavMesh BFS corner escape, and brief point-blank punch-dodge bursts |
@@ -170,10 +170,10 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_horde_grenade` | `"1"` | Throw predictive grenades only toward incoming hordes or surrounded teammates |
 | `l4d2_bot_ai_horde_grenade_cd` | `"15.0"` | Minimum team-wide cooldown between AI grenade throws (seconds) |
 | `l4d2_bot_ai_horde_grenade_min_mob` | `"8"` | Minimum rushing mob size required to trigger horde grenades |
-| `l4d2_bot_ai_horde_save_molo_tank` | `"1"` | Reserve Molotovs for Tanks until chapter Tank encounters are dead (and on finales), then throw at Tanks |
+| `l4d2_bot_ai_horde_save_molo_tank` | `"1"` | Reserve Molotovs for Tanks until chapter Tank encounters are dead (and on finales), then throw live-tracked ballistic Molotovs at Tanks |
 | `l4d2_bot_ai_witch_stealth` | `"1"` | Turn off flashlights, walk/crouch quietly around calm Witches, and avoid shooting/blasting near them |
-| `l4d2_bot_ai_witch_crown` | `"1"` | Shotgun Witch crowning mode (`0` = off, `1` = smart — respects sneaking humans, `2` = aggressive) |
-| `l4d2_bot_ai_witch_crown_range` | `"420.0"` | Maximum range for a shotgun bot to approach and point-blank crown a calm Witch |
+| `l4d2_bot_ai_witch_crown` | `"1"` | Witch elimination mode (`0` = off, `1` = smart — respects sneaking humans, `2` = aggressive; supports both shotgun point-blank crowning and ranged sniper headshot-stagger kills) |
+| `l4d2_bot_ai_witch_crown_range` | `"420.0"` | Maximum range for a shotgun bot to approach and point-blank crown a calm Witch (ranged sniper kills automatically extend to `850`) |
 | `l4d2_bot_ai_saferoom_radio_fix` | `"1"` | Fix the saferoom Talk-lock bug that prevents players from using Z/X radio commands |
 
 ---

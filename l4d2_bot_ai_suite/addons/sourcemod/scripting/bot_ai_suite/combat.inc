@@ -62,6 +62,16 @@ bool  g_bCbtChargerDodge = true;
 bool  g_bCbtTankKite = true;
 float g_fCbtTankSafeDist = 600.0;
 
+// Weapon accuracy / recoil precision profiles (derived from L4D2 weapon scripts)
+#define PREC_MELEE           0
+#define PREC_SHOTGUN         1
+#define PREC_PISTOL          2
+#define PREC_SMG             3
+#define PREC_PRECISION_RIFLE 4
+#define PREC_HEAVY_AUTO      5
+#define PREC_SNIPER          6
+#define PREC_EXPLOSIVE       7
+
 int   g_iCbtTargetRef[MAXPLAYERS + 1];
 float g_fCbtTargetAimPos[MAXPLAYERS + 1][3];
 bool  g_bCbtAimHead[MAXPLAYERS + 1];
@@ -75,6 +85,8 @@ float g_fCbtSmoothAng[MAXPLAYERS + 1][3];
 bool  g_bCbtSmoothInit[MAXPLAYERS + 1];
 float g_fCbtNextShove[MAXPLAYERS + 1];
 float g_fCbtReleaseAtkUntil[MAXPLAYERS + 1];
+float g_fCbtBurstStart[MAXPLAYERS + 1];
+float g_fCbtBurstPauseUntil[MAXPLAYERS + 1];
 float g_fCbtLastDmgTime[MAXPLAYERS + 1];
 int   g_iCbtLastAtkRef[MAXPLAYERS + 1];
 float g_fCbtRiotShovedUntil[MAXPLAYERS + 1];
@@ -99,6 +111,8 @@ int   g_iCbtJustShovedRef[MAXPLAYERS + 1];
 float g_fCbtJustShovedUntil[MAXPLAYERS + 1];
 int   g_iCbtCloseCommonCount[MAXPLAYERS + 1];
 float g_fCbtGunSwapCD[MAXPLAYERS + 1];
+float g_fCbtMeleeHoldUntil[MAXPLAYERS + 1];
+float g_fCbtAllowMeleeSwapUntil[MAXPLAYERS + 1];
 bool  g_bCbtM60LastShotPending[MAXPLAYERS + 1];
 int   g_iCbtM60LastShotRef[MAXPLAYERS + 1];
 float g_fCbtM60SwapCD[MAXPLAYERS + 1];
@@ -256,12 +270,15 @@ void Combat_ClearBot(int bot)
 	g_bCbtSmoothInit[bot]      = false;
 	g_fCbtNextShove[bot]       = 0.0;
 	g_fCbtReleaseAtkUntil[bot] = 0.0;
+	g_fCbtBurstStart[bot]      = 0.0;
+	g_fCbtBurstPauseUntil[bot] = 0.0;
 	g_fCbtLastDmgTime[bot]     = 0.0;
 	g_iCbtLastAtkRef[bot]      = INVALID_ENT_REFERENCE;
 	g_fBotReloadClaimUntil[bot]= 0.0;
 	g_bCombatFlankingRiot[bot]  = false;
 	g_bCombatKitingTank[bot]    = false;
 	g_bCombatChargingDodge[bot] = false;
+	g_bCombatSteadyStance[bot]  = false;
 	g_fCbtRiotShovedUntil[bot]  = 0.0;
 	g_iCbtRiotFlankSide[bot]    = (bot % 2 == 0) ? 1 : -1;
 	g_fCbtNextRiotSideCheck[bot]= 0.0;
@@ -285,6 +302,8 @@ void Combat_ClearBot(int bot)
 	g_fCbtJustShovedUntil[bot]  = 0.0;
 	g_iCbtCloseCommonCount[bot] = 0;
 	g_fCbtGunSwapCD[bot]        = 0.0;
+	g_fCbtMeleeHoldUntil[bot]      = 0.0;
+	g_fCbtAllowMeleeSwapUntil[bot] = 0.0;
 	g_bCbtM60LastShotPending[bot]= false;
 	g_iCbtM60LastShotRef[bot]    = INVALID_ENT_REFERENCE;
 	g_fCbtM60SwapCD[bot]         = 0.0;
@@ -504,9 +523,11 @@ Action Combat_OnWeaponCanSwitchTo(int client, int weapon)
 
 	char cls[48];
 	GetEntityClassname(weapon, cls, sizeof(cls));
-	if (strcmp(cls, "weapon_pistol") != 0 && strcmp(cls, "weapon_pistol_magnum") != 0)
+	bool isMeleeSec = (strcmp(cls, "weapon_melee") == 0 || strcmp(cls, "weapon_chainsaw") == 0);
+	bool isPistolSec = (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0);
+	if (!isMeleeSec && !isPistolSec)
 	{
-		return Plugin_Continue; // Allow melee & chainsaw freely!
+		return Plugin_Continue;
 	}
 
 	int primary = GetPlayerWeaponSlot(client, 0);
@@ -518,7 +539,7 @@ Action Combat_OnWeaponCanSwitchTo(int client, int weapon)
 		return Plugin_Continue;
 	}
 
-	// Allow grenade launcher bots to switch to pistol/magnum freely for close-quarters self-defense!
+	// Allow grenade launcher bots to switch to pistol/melee freely for close-quarters self-defense!
 	char pCls[48];
 	GetEntityClassname(primary, pCls, sizeof(pCls));
 	if (strcmp(pCls, "weapon_grenade_launcher") == 0)
@@ -526,19 +547,34 @@ Action Combat_OnWeaponCanSwitchTo(int client, int weapon)
 		return Plugin_Continue;
 	}
 
+	// Primary empty -> allow switching to secondary freely
 	int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
-	if (strcmp(pCls, "weapon_rifle_m60") == 0)
+	bool primaryHasAmmo = (strcmp(pCls, "weapon_rifle_m60") == 0)
+		? (clip > 0)
+		: (clip > 0 || L4D_GetReserveAmmo(client, primary) > 0);
+	if (!primaryHasAmmo)
 	{
-		return (clip > 0) ? Plugin_Handled : Plugin_Continue;
+		return Plugin_Continue;
 	}
 
-	int reserve = L4D_GetReserveAmmo(client, primary);
-	if (clip > 0 || reserve > 0)
+	// Melee/chainsaw is ONLY allowed when an enemy is actually in close melee range (or explicitly authorized by Combat_ManagePrimaryVsMelee)!
+	if (isMeleeSec)
 	{
+		float now = GetGameTime();
+		if (now < g_fCbtAllowMeleeSwapUntil[client])
+		{
+			return Plugin_Continue;
+		}
+		if (!g_bCbtKiteActive[client] && !g_bCombatKitingTank[client]
+			&& (now - g_fBotNearestCommonTime[client]) <= 0.30
+			&& g_fBotNearestCommonDistSqr[client] <= 22500.0) // <= 150u close threat
+		{
+			return Plugin_Continue;
+		}
 		return Plugin_Handled;
 	}
 
-	return Plugin_Continue;
+	return Plugin_Handled;
 }
 
 // ---- Smooth Combat Helpers ----
@@ -918,13 +954,14 @@ bool Combat_IsSpottedBySquad(int si)
 	return false;
 }
 
-bool Combat_GetWeaponInfo(int bot, int &activeWpn, bool &isMelee, bool &isShotgun, bool &isFullAuto, bool &isExplosive)
+bool Combat_GetWeaponInfo(int bot, int &activeWpn, bool &isMelee, bool &isShotgun, bool &isFullAuto, bool &isExplosive, int &precTier = PREC_PISTOL)
 {
 	activeWpn   = GetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon");
 	isMelee     = false;
 	isShotgun   = false;
 	isFullAuto  = false;
 	isExplosive = false;
+	precTier    = PREC_PISTOL;
 
 	if (activeWpn <= MaxClients || !IsValidEntity(activeWpn)) return false;
 
@@ -938,30 +975,160 @@ bool Combat_GetWeaponInfo(int bot, int &activeWpn, bool &isMelee, bool &isShotgu
 	if (strcmp(cls, "weapon_grenade_launcher") == 0)
 	{
 		isExplosive = true;
+		precTier    = PREC_EXPLOSIVE;
 		return true;
 	}
 	if (strcmp(cls, "weapon_melee") == 0 || strcmp(cls, "weapon_chainsaw") == 0)
 	{
-		isMelee = true;
+		isMelee    = true;
 		isFullAuto = (strcmp(cls, "weapon_chainsaw") == 0);
+		precTier   = PREC_MELEE;
 		return true;
 	}
 	if (StrContains(cls, "shotgun", false) != -1)
 	{
 		isShotgun = true;
+		precTier  = PREC_SHOTGUN;
 		return true;
 	}
-	if (strcmp(cls, "weapon_rifle") == 0
-		|| strcmp(cls, "weapon_rifle_ak47") == 0
-		|| strcmp(cls, "weapon_rifle_sg552") == 0
-		|| strcmp(cls, "weapon_rifle_m60") == 0
-		|| strcmp(cls, "weapon_smg") == 0
+	if (strcmp(cls, "weapon_hunting_rifle") == 0
+		|| strcmp(cls, "weapon_sniper_military") == 0
+		|| strcmp(cls, "weapon_sniper_scout") == 0
+		|| strcmp(cls, "weapon_sniper_awp") == 0)
+	{
+		precTier = PREC_SNIPER;
+		return true;
+	}
+	if (strcmp(cls, "weapon_rifle_ak47") == 0 || strcmp(cls, "weapon_rifle_m60") == 0)
+	{
+		isFullAuto = true;
+		precTier   = PREC_HEAVY_AUTO;
+		return true;
+	}
+	if (strcmp(cls, "weapon_rifle") == 0 || strcmp(cls, "weapon_rifle_sg552") == 0)
+	{
+		isFullAuto = true;
+		precTier   = PREC_PRECISION_RIFLE;
+		return true;
+	}
+	if (strcmp(cls, "weapon_rifle_desert") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0)
+	{
+		precTier = PREC_PRECISION_RIFLE;
+		return true;
+	}
+	if (strcmp(cls, "weapon_smg") == 0
 		|| strcmp(cls, "weapon_smg_silenced") == 0
 		|| strcmp(cls, "weapon_smg_mp5") == 0)
 	{
 		isFullAuto = true;
+		precTier   = PREC_SMG;
+		return true;
 	}
 	return true;
+}
+
+// Smart Primary vs Close-Range Melee Manager:
+//   - Draws melee/chainsaw ONLY when real non-Boomer/non-Tank threats are in close melee reach (<= 125u, exit hysteresis 165u).
+//   - In ALL other situations (normal travel, mid/long combat, Tank, Boomer, distant pin rescue, post-clear), switches cleanly to primary weapon!
+void Combat_ManagePrimaryVsMelee(int bot, float now, float nearestCiDist, float nearNonBoomerSiDist, bool boomerNear, bool tankNear, bool calmWitchNear, bool pinDistant)
+{
+	if (!g_bCbtKeepPrimary || L4D_IsPlayerIncapacitated(bot)) return;
+	if (now < g_fCbtGunSwapCD[bot]) return;
+
+	int activeWpn = GetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon");
+	int primary   = GetPlayerWeaponSlot(bot, 0);
+	int secondary = GetPlayerWeaponSlot(bot, 1);
+	if (activeWpn != primary && activeWpn != secondary) return; // Don't interrupt healing/grenade/item actions
+
+	bool hasUsablePrimary = false;
+	bool primaryIsGL = false;
+	char pCls[40];
+	pCls[0] = '\0';
+	if (primary > MaxClients && IsValidEntity(primary))
+	{
+		GetEntityClassname(primary, pCls, sizeof(pCls));
+		primaryIsGL = (strcmp(pCls, "weapon_grenade_launcher") == 0);
+		int pClip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+		hasUsablePrimary = (strcmp(pCls, "weapon_rifle_m60") == 0)
+			? (pClip > 0)
+			: (pClip > 0 || L4D_GetReserveAmmo(bot, primary) > 0);
+	}
+	if (!hasUsablePrimary) return;
+
+	bool hasMeleeSec = false;
+	char sCls[40];
+	sCls[0] = '\0';
+	if (secondary > MaxClients && IsValidEntity(secondary))
+	{
+		GetEntityClassname(secondary, sCls, sizeof(sCls));
+		if (strcmp(sCls, "weapon_melee") == 0)
+		{
+			hasMeleeSec = true;
+		}
+		else if (strcmp(sCls, "weapon_chainsaw") == 0)
+		{
+			int cClip = HasEntProp(secondary, Prop_Send, "m_iClip1") ? GetEntProp(secondary, Prop_Send, "m_iClip1") : 0;
+			hasMeleeSec = (cClip > 0);
+		}
+	}
+
+	bool holdingPrimary = (activeWpn == primary);
+	bool holdingMelee   = (activeWpn == secondary && hasMeleeSec);
+
+	float closeThreat = (nearestCiDist < nearNonBoomerSiDist) ? nearestCiDist : nearNonBoomerSiDist;
+	bool emergencyGun = (boomerNear || tankNear || pinDistant || g_bCbtKiteActive[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot]);
+
+	// Grenade Launcher close-quarters self-defense: allow secondary (melee or pistol) when enemy is inside safe blast range (< 235u)!
+	if (primaryIsGL)
+	{
+		if (closeThreat <= 235.0 || pinDistant)
+		{
+			if (holdingPrimary && secondary > MaxClients && IsValidEntity(secondary) && sCls[0] != '\0')
+			{
+				g_fCbtAllowMeleeSwapUntil[bot] = now + 0.40;
+				g_fCbtGunSwapCD[bot]           = now + 0.45;
+				FakeClientCommand(bot, "use %s", sCls);
+			}
+		}
+		else if (!holdingPrimary && closeThreat > 290.0 && now >= g_fCbtMeleeHoldUntil[bot])
+		{
+			g_fCbtGunSwapCD[bot] = now + 0.45;
+			FakeClientCommand(bot, "use %s", pCls);
+		}
+		return;
+	}
+
+	bool wantMelee = false;
+	if (hasMeleeSec && !emergencyGun && !calmWitchNear)
+	{
+		float thresh = holdingMelee ? 165.0 : 125.0;
+		if (closeThreat <= thresh || (holdingMelee && now < g_fCbtMeleeHoldUntil[bot]))
+		{
+			wantMelee = true;
+		}
+	}
+
+	if (wantMelee)
+	{
+		if (!holdingMelee)
+		{
+			g_fCbtAllowMeleeSwapUntil[bot] = now + 0.40;
+			g_fCbtMeleeHoldUntil[bot]      = now + 0.90;
+			g_fCbtGunSwapCD[bot]           = now + 0.45;
+			FakeClientCommand(bot, "use %s", sCls);
+		}
+		else if (closeThreat <= 135.0)
+		{
+			g_fCbtMeleeHoldUntil[bot] = now + 0.65;
+		}
+	}
+	else if (!holdingPrimary)
+	{
+		// Not in close melee combat -> always keep primary weapon equipped!
+		g_fCbtMeleeHoldUntil[bot] = 0.0;
+		g_fCbtGunSwapCD[bot]      = now + 0.45;
+		FakeClientCommand(bot, "use %s", pCls);
+	}
 }
 
 Action Combat_Timer_SelectTargets(Handle timer)
@@ -1072,6 +1239,27 @@ Action Combat_Timer_SelectTargets(Handle timer)
 		g_fBotNearestCommonDistSqr[bot] = nearestCiSqr;
 		g_fBotNearestCommonTime[bot]    = now;
 		g_iCbtCloseCommonCount[bot]     = closeCiCnt;
+
+		// Pre-scan nearby SI/Boomer/Tank/pin context for smart close-range melee vs primary weapon selection
+		float nearNonBoomerSiDist = 999999.0;
+		bool boomerNear = false;
+		bool tankNear   = false;
+		bool pinDistant = false;
+		for (int idx = 0; idx < siCount; idx++)
+		{
+			float dSi = GetVectorDistance(botPos, siOrig[idx]);
+			int zc = siClass[idx];
+			if (zc == ZOMBIE_TANK && dSi <= 520.0) tankNear = true;
+			else if (zc == ZOMBIE_BOOMER && dSi <= 190.0) boomerNear = true;
+			else if (zc != ZOMBIE_TANK && zc != ZOMBIE_BOOMER && dSi < nearNonBoomerSiDist) nearNonBoomerSiDist = dSi;
+			if (siPinning[idx] && siVictim[idx] > 0 && siVictim[idx] != bot && dSi > 92.0 && dSi <= g_fCbtPinRange)
+			{
+				pinDistant = true;
+			}
+		}
+		float nearestCiDist = (nearestCiSqr < 99999990.0) ? SquareRoot(nearestCiSqr) : 999999.0;
+		bool calmWitchNear = (g_bWitchStealth[bot] || Witch_WouldBlastDisturbCalm(botPos, 240.0));
+		Combat_ManagePrimaryVsMelee(bot, now, nearestCiDist, nearNonBoomerSiDist, boomerNear, tankNear, calmWitchNear, pinDistant);
 
 		bool isRearGuardBot = (rearGuardActive && Formation_IsRearGuardBot(bot));
 		float effSIHear = rearGuardActive ? (isRearGuardBot ? 820.0 : 540.0) : g_fCbtHearRange;
@@ -2129,6 +2317,7 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	g_bCombatFlankingRiot[client]  = false;
 	g_bCombatKitingTank[client]    = false;
 	g_bCombatChargingDodge[client] = false;
+	g_bCombatSteadyStance[client]  = false;
 	if (!g_bCbtEnable) return false;
 
 	// Staggered / turn-based reload runs even between targets so bots never reload simultaneously!
@@ -2145,9 +2334,9 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 		return reloadChanged;
 	}
 
-	int activeWpn;
+	int activeWpn, precTier;
 	bool isMelee, isShotgun, isFullAuto, isExplosive;
-	bool hasWpn = Combat_GetWeaponInfo(client, activeWpn, isMelee, isShotgun, isFullAuto, isExplosive);
+	bool hasWpn = Combat_GetWeaponInfo(client, activeWpn, isMelee, isShotgun, isFullAuto, isExplosive, precTier);
 
 	float botPos[3];
 	GetClientAbsOrigin(client, botPos);
@@ -2319,10 +2508,24 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	float desiredAng[3];
 	BotAI_GetAimAngles(botEye, aimPos, desiredAng);
 
-	if (g_fCbtAimSway > 0.0 && tgtKind != TGT_ROCK && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE && tgtKind != TGT_SHOVE_VICTIM)
+	// Active Recoil Compensation ("压枪"): pull smoothly against Source Engine m_vecPunchAngle
+	// so AK-47, M60, Snipers, Magnum & Rifles keep follow-up rounds laser-tight instead of climbing overhead!
+	float punch[3] = { 0.0, 0.0, 0.0 };
+	if (!isMelee && !isExplosive && tgtKind != TGT_SHOVE_VICTIM && HasEntProp(client, Prop_Send, "m_vecPunchAngle"))
 	{
-		desiredAng[0] = BotAI_ClampFloat(desiredAng[0] + Cosine(now * 2.9 + float(client) * 1.3) * (g_fCbtAimSway * 0.7), -89.0, 89.0);
-		desiredAng[1] = BotAI_NormalizeAngle(desiredAng[1] + Sine(now * 3.4 + float(client) * 1.9) * g_fCbtAimSway);
+		GetEntPropVector(client, Prop_Send, "m_vecPunchAngle", punch);
+		float recPitchScale = (precTier == PREC_SNIPER) ? 0.96 : 0.90;
+		float recYawScale   = (precTier == PREC_SNIPER) ? 0.90 : 0.85;
+		desiredAng[0] = BotAI_ClampFloat(desiredAng[0] - punch[0] * recPitchScale, -89.0, 89.0);
+		desiredAng[1] = BotAI_NormalizeAngle(desiredAng[1] - punch[1] * recYawScale);
+	}
+
+	if (g_fCbtAimSway > 0.0 && precTier != PREC_SNIPER
+		&& tgtKind != TGT_ROCK && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE && tgtKind != TGT_SHOVE_VICTIM)
+	{
+		float swayScale = ((GetEntityFlags(client) & FL_DUCKING) != 0) ? 0.45 : 1.0;
+		desiredAng[0] = BotAI_ClampFloat(desiredAng[0] + Cosine(now * 2.9 + float(client) * 1.3) * (g_fCbtAimSway * 0.7 * swayScale), -89.0, 89.0);
+		desiredAng[1] = BotAI_NormalizeAngle(desiredAng[1] + Sine(now * 3.4 + float(client) * 1.9) * (g_fCbtAimSway * swayScale));
 	}
 
 	if (!g_bCbtSmoothInit[client])
@@ -2600,16 +2803,116 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 		}
 	}
 
-	float fireCone = (isMelee || isShotgun) ? 18.0 : 10.5;
-	if (tgtKind == TGT_ROCK && fireCone < 14.0) fireCone = 14.0;
-	if (tgtKind == TGT_SMOKER_TONGUE) fireCone = 9.0; // Pinpoint cone on thin tongue strand
-	if (dist < 140.0 && tgtKind != TGT_SMOKER_TONGUE) fireCone += 6.0;
+	float fireCone = 9.0;
+	if (isMelee)                              fireCone = 18.0;
+	else if (isShotgun)                       fireCone = 15.5;
+	else if (precTier == PREC_SNIPER)         fireCone = 5.5;
+	else if (precTier == PREC_HEAVY_AUTO)     fireCone = 7.5;
+	else if (precTier == PREC_PRECISION_RIFLE) fireCone = 8.0;
+
+	if (tgtKind == TGT_ROCK && fireCone < 12.0) fireCone = 12.0;
+	if (tgtKind == TGT_SMOKER_TONGUE) fireCone = (precTier == PREC_SNIPER) ? 5.0 : 8.0;
+	if (dist < 140.0 && tgtKind != TGT_SMOKER_TONGUE) fireCone += 5.5;
 
 	bool canInterruptShotgun = (isShotgun && clip >= 1 && (tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE || tgtKind == TGT_CLOSE_CI || tgtKind == TGT_COVER_CI || tgtKind == TGT_RIOT_FLANK || dist <= 280.0));
 	bool weaponReady = (!gunEmpty && (!isReloading || canInterruptShotgun));
 
+	// Apply high-priority combat mobility first (Charger Dodge / Tank Kite) so we know whether we are free to take a steady accuracy stance!
+	bool mobilityActive = Combat_ApplyCombatMobility(client, now, buttons, vel, angles);
+
+	// Stationary / Crouch Precision Stance for high-movement-spread weapons (Snipers, AK-47, M60, SCAR, M16, Magnum, long-range SMG):
+	// In L4D2, running adds 3.0~6.0 deg of random spread on Snipers/AK/M16; stopping & crouching cuts spread by 10x~100x!
+	bool steadyStance = false;
+	if (!mobilityActive && !isMelee && !isShotgun && !isExplosive && weaponReady && !isIncap
+		&& !g_bHazardEscaping[client] && !g_bLadderClearing[client] && !g_bEndZoneEntering[client]
+		&& GetEntityMoveType(client) != MOVETYPE_LADDER && angError <= 24.0)
+	{
+		bool pinSteady = ((tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE) && !(isShotgun && dist > 420.0));
+		if (pinSteady)
+		{
+			int vic = BotAI_GetPinnedVictim(targetEnt);
+			if (vic > 0)
+			{
+				float vicPos[3];
+				GetClientAbsOrigin(vic, vicPos);
+				if (GetVectorDistance(botPos, vicPos) > 92.0)
+				{
+					vel[0] = 0.0;
+					vel[1] = 0.0;
+					steadyStance = true;
+				}
+			}
+		}
+
+		// Don't stop & lag far behind the human leader on non-urgent distant commons
+		bool okToPause = true;
+		if (!steadyStance && !urgent && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE
+			&& tgtKind != TGT_ROCK && tgtKind != TGT_SI && tgtKind != TGT_WITCH)
+		{
+			int leader = g_iFormationLeader[client];
+			if (BotAI_IsAliveHuman(leader))
+			{
+				float lPos[3];
+				GetClientAbsOrigin(leader, lPos);
+				if (GetVectorDistance(botPos, lPos) > 420.0)
+				{
+					okToPause = false;
+				}
+			}
+		}
+
+		if (!steadyStance && okToPause && g_iCbtCloseCommonCount[client] == 0 && dist >= 160.0)
+		{
+			if ((precTier == PREC_SNIPER && dist >= 160.0)
+				|| (precTier == PREC_HEAVY_AUTO && dist >= 190.0)
+				|| (precTier == PREC_PRECISION_RIFLE && dist >= 280.0)
+				|| (precTier == PREC_SMG && dist >= 420.0))
+			{
+				vel[0] = 0.0;
+				vel[1] = 0.0;
+				steadyStance = true;
+			}
+		}
+
+		// Crouch while stationary to achieve minimum spread (skip crouch when peeking over low cover/railings so we never lose LOS!)
+		if (steadyStance && !g_bCbtAimHead[client] && dist >= 175.0 && (aimPos[2] - botPos[2]) >= 18.0
+			&& g_iCbtCloseCommonCount[client] == 0)
+		{
+			buttons |= IN_DUCK;
+		}
+		g_bCombatSteadyStance[client] = steadyStance;
+	}
+	else if (!mobilityActive && isShotgun && weaponReady && (tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE)
+		&& !g_bHazardEscaping[client] && angError <= 28.0 && dist <= 420.0)
+	{
+		int vic = BotAI_GetPinnedVictim(targetEnt);
+		if (vic > 0)
+		{
+			float vicPos[3];
+			GetClientAbsOrigin(vic, vicPos);
+			if (GetVectorDistance(botPos, vicPos) > 92.0)
+			{
+				vel[0] = 0.0;
+				vel[1] = 0.0;
+				g_bCombatSteadyStance[client] = true;
+			}
+		}
+	}
+
 	if (weaponReady && angError <= fireCone)
 	{
+		// Wait 1~2 ticks for running momentum to settle before firing high-movement-spread Sniper Rifles at range!
+		bool waitForSniperSettle = false;
+		if (precTier == PREC_SNIPER && steadyStance && dist >= 210.0 && !urgent)
+		{
+			float bVel[3];
+			GetEntPropVector(client, Prop_Data, "m_vecVelocity", bVel);
+			if ((bVel[0] * bVel[0] + bVel[1] * bVel[1]) > 7225.0) // > 85 u/s still sliding
+			{
+				waitForSniperSettle = true;
+			}
+		}
+
 		bool calmWitchInLine = (!isMelee && tgtKind != TGT_WITCH && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE && Witch_WouldShotDisturbCalm(botEye, aimPos, 60.0));
 		int rayTarget = (tgtKind == TGT_SMOKER_TONGUE) ? 0 : targetEnt;
 		int ignoreSurv = 0;
@@ -2629,19 +2932,61 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 				}
 			}
 		}
-		if (!calmWitchInLine && (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, g_fCbtSmoothAng[client], dist, rayTarget, ignoreSurv)))
+
+		// Trace friendly-fire along the ACTUAL bullet direction (viewAngles + m_vecPunchAngle)!
+		float actualFireAng[3];
+		actualFireAng[0] = BotAI_ClampFloat(g_fCbtSmoothAng[client][0] + punch[0], -89.0, 89.0);
+		actualFireAng[1] = BotAI_NormalizeAngle(g_fCbtSmoothAng[client][1] + punch[1]);
+		actualFireAng[2] = 0.0;
+
+		if (!waitForSniperSettle && !calmWitchInLine && (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, actualFireAng, dist, rayTarget, ignoreSurv)))
 		{
 			if (isFullAuto)
 			{
-				buttons |= IN_ATTACK;
+				// Controlled burst fire at mid/long range so AK-47 / M60 / Rifles never bloom to max spread!
+				bool useBurst = (tgtKind != TGT_TANK || dist >= 560.0)
+					&& ((precTier == PREC_HEAVY_AUTO && dist >= 360.0)
+						|| ((precTier == PREC_PRECISION_RIFLE || precTier == PREC_SMG) && dist >= 500.0));
+				if (useBurst)
+				{
+					float burstDur = (precTier == PREC_HEAVY_AUTO) ? 0.36 : 0.45;
+					float pauseDur = (precTier == PREC_HEAVY_AUTO) ? 0.15 : 0.12;
+					if (now < g_fCbtBurstPauseUntil[client])
+					{
+						buttons &= ~IN_ATTACK;
+					}
+					else
+					{
+						if (g_fCbtBurstStart[client] <= 0.0 || (now - g_fCbtBurstStart[client]) > (burstDur + 0.50))
+						{
+							g_fCbtBurstStart[client] = now;
+						}
+						if ((now - g_fCbtBurstStart[client]) >= burstDur)
+						{
+							g_fCbtBurstPauseUntil[client] = now + pauseDur;
+							g_fCbtBurstStart[client]      = 0.0;
+							buttons &= ~IN_ATTACK;
+						}
+						else
+						{
+							buttons |= IN_ATTACK;
+						}
+					}
+				}
+				else
+				{
+					g_fCbtBurstStart[client] = 0.0;
+					buttons |= IN_ATTACK;
+				}
 			}
 			else
 			{
 				float nextAtk = HasEntProp(activeWpn, Prop_Send, "m_flNextPrimaryAttack") ? GetEntPropFloat(activeWpn, Prop_Send, "m_flNextPrimaryAttack") : 0.0;
+				float paceCD  = (precTier == PREC_SNIPER && dist >= 520.0 && !urgent) ? 0.30 : 0.03;
 				if (now >= g_fCbtReleaseAtkUntil[client] && now >= nextAtk)
 				{
 					buttons |= IN_ATTACK;
-					g_fCbtReleaseAtkUntil[client] = now + 0.03;
+					g_fCbtReleaseAtkUntil[client] = now + paceCD;
 				}
 				else buttons &= ~IN_ATTACK;
 			}
@@ -2649,27 +2994,6 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 		else buttons &= ~IN_ATTACK;
 	}
 	else buttons &= ~IN_ATTACK;
-
-	// Movement priority: 1) Charger Dodge -> 2) Tank Kite -> 3) Steady gun-first pin rescue stance (only when actively firing in effective range!)
-	if (!Combat_ApplyCombatMobility(client, now, buttons, vel, angles))
-	{
-		if (!isMelee && weaponReady && (tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE)
-			&& !g_bHazardEscaping[client] && angError <= 28.0 && !(isShotgun && dist > 420.0))
-		{
-			int vic = BotAI_GetPinnedVictim(targetEnt);
-			if (vic > 0)
-			{
-				float vicPos[3];
-				GetClientAbsOrigin(vic, vicPos);
-				if (GetVectorDistance(botPos, vicPos) > 92.0)
-				{
-					// Hold steady firing stance so native AI never chases after the smoked/pinned teammate and loses LOS!
-					vel[0] = 0.0;
-					vel[1] = 0.0;
-				}
-			}
-		}
-	}
 
 	return true;
 }

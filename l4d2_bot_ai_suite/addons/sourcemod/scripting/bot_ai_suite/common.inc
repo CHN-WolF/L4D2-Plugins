@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.5"
+#define SUITE_VERSION  "1.9.0"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -51,6 +51,7 @@ int  g_iCombatTargetKind[MAXPLAYERS + 1];
 bool g_bCombatFlankingRiot[MAXPLAYERS + 1];
 bool g_bCombatKitingTank[MAXPLAYERS + 1];
 bool g_bCombatChargingDodge[MAXPLAYERS + 1];
+bool g_bCombatSteadyStance[MAXPLAYERS + 1];
 bool g_bPlayerBiled[MAXPLAYERS + 1];
 float g_fBotReloadClaimUntil[MAXPLAYERS + 1];
 bool g_bHordeActive = false;
@@ -93,6 +94,7 @@ stock void BotAI_ClearSharedClientState(int client)
 	g_bCombatFlankingRiot[client]     = false;
 	g_bCombatKitingTank[client]       = false;
 	g_bCombatChargingDodge[client]    = false;
+	g_bCombatSteadyStance[client]     = false;
 	g_bPlayerBiled[client]            = false;
 	g_fBotReloadClaimUntil[client]    = 0.0;
 	g_bHordeThrowing[client]          = false;

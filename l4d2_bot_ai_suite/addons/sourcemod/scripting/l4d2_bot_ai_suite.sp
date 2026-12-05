@@ -502,7 +502,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 	}
 
 	// Priority 1.5: Active predictive ballistic grenade throw during horde / trapped teammate / Tank Molotov
-	if (Horde_OnPlayerRunCmd_Throw(client, buttons, angles))
+	if (Horde_OnPlayerRunCmd_Throw(client, buttons, vel, angles))
 	{
 		return Plugin_Changed;
 	}
