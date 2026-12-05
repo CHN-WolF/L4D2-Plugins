@@ -51,22 +51,32 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	return APLRes_Success;
 }
 
+void Suite_RefreshItemHintFeature()
+{
+	bool hasLib = LibraryExists("l4d2_item_hint");
+	g_bItemHintMarkInfectedOk = (hasLib
+		&& GetFeatureStatus(FeatureType_Native, "L4D2_ItemHint_MarkInfected") == FeatureStatus_Available
+		&& GetFeatureStatus(FeatureType_Native, "L4D2_ItemHint_IsInfectedMarked") == FeatureStatus_Available);
+	g_bItemHintMarkSpotOk     = (hasLib
+		&& GetFeatureStatus(FeatureType_Native, "L4D2_ItemHint_MarkSpot") == FeatureStatus_Available);
+}
+
 public void OnAllPluginsLoaded()
 {
-	g_bItemHintAvailable = LibraryExists("l4d2_item_hint");
+	Suite_RefreshItemHintFeature();
 	SafeRevive_OnLibrariesChanged();
 	Combat_RefreshExternalPatches();
 }
 
 public void OnLibraryAdded(const char[] name)
 {
-	if (StrEqual(name, "l4d2_item_hint")) g_bItemHintAvailable = true;
+	if (StrEqual(name, "l4d2_item_hint")) Suite_RefreshItemHintFeature();
 	if (StrEqual(name, "actionslib")) SafeRevive_OnLibrariesChanged();
 }
 
 public void OnLibraryRemoved(const char[] name)
 {
-	if (StrEqual(name, "l4d2_item_hint")) g_bItemHintAvailable = false;
+	if (StrEqual(name, "l4d2_item_hint")) Suite_RefreshItemHintFeature();
 	if (StrEqual(name, "actionslib")) SafeRevive_OnLibrariesChanged();
 }
 
@@ -103,6 +113,8 @@ public void OnPluginStart()
 	HookEvent("player_now_it", Suite_Event_Biled, EventHookMode_Post);
 	HookEvent("player_no_longer_it", Suite_Event_Unbiled, EventHookMode_Post);
 	HookEvent("player_death", Suite_Event_PlayerDeath, EventHookMode_Post);
+	HookEvent("player_team", Suite_Event_PlayerTeam, EventHookMode_Post);
+	HookEvent("player_bot_replace", Suite_Event_BotReplace, EventHookMode_Post);
 	HookEvent("create_panic_event", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
 	HookEventEx("finale_start", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
 	HookEvent("weapon_fire", Suite_Event_WeaponFire, EventHookMode_Post);
@@ -149,6 +161,7 @@ public void OnMapStart()
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
 	g_fPostTriggerAlertUntil = 0.0;
+	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
@@ -157,6 +170,7 @@ public void OnMapStart()
 	Trigger_OnMapStart();
 	Witch_ResetAll(false);
 	Witch_StartTimer();
+	Formation_OnMapStart();
 	Formation_ResetAll(false);
 	Formation_CacheLadders();
 	Formation_StartTimers();
@@ -168,6 +182,7 @@ public void OnMapStart()
 
 public void OnMapEnd()
 {
+	BotAI_ResetHazardCache();
 	Hazard_ResetAll(false);
 	Saferoom_StopTimer();
 	Scavenge_ResetAll(false);
@@ -215,6 +230,7 @@ void Suite_Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
 	g_fPostTriggerAlertUntil = 0.0;
+	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
@@ -371,22 +387,69 @@ void Suite_Event_Unbiled(Event event, const char[] name, bool dontBroadcast)
 	if (client > 0 && client <= MaxClients) g_bPlayerBiled[client] = false;
 }
 
+void Suite_ResetClientAll(int client, bool isDisconnect)
+{
+	if (client <= 0 || client > MaxClients) return;
+
+	BotAI_ClearSharedClientState(client);
+	g_fSuiteRadioCD[client] = 0.0;
+
+	Hazard_ClearClient(client, false);
+	Saferoom_ClearBot(client, false);
+	SafeRevive_ClearClient(client);
+	Scavenge_ClearBot(client, false);
+	Scavenge_ClearBL(client);
+	Trigger_ClearBot(client, false);
+	Trigger_ClearBL(client);
+	Witch_ClearClient(client);
+	if (isDisconnect)
+	{
+		Formation_OnClientDisconnect(client);
+	}
+	else
+	{
+		Formation_ClearClient(client);
+	}
+	Combat_ClearBot(client);
+	Horde_ClearBot(client, false);
+}
+
 void Suite_Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 {
 	int client = GetClientOfUserId(event.GetInt("userid"));
 	if (client > 0 && client <= MaxClients)
 	{
-		g_bPlayerBiled[client] = false;
-		g_fBotReloadClaimUntil[client] = 0.0;
+		Suite_ResetClientAll(client, false);
 	}
+}
+
+void Suite_Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
+{
+	int client = GetClientOfUserId(event.GetInt("userid"));
+	int oldTeam = event.GetInt("oldteam");
+	int newTeam = event.GetInt("team");
+	if (client > 0 && client <= MaxClients && oldTeam != newTeam)
+	{
+		Suite_ResetClientAll(client, false);
+	}
+}
+
+void Suite_Event_BotReplace(Event event, const char[] name, bool dontBroadcast)
+{
+	int player = GetClientOfUserId(event.GetInt("player"));
+	int bot    = GetClientOfUserId(event.GetInt("bot"));
+	if (player > 0 && player <= MaxClients) Suite_ResetClientAll(player, false);
+	if (bot > 0 && bot <= MaxClients)       Suite_ResetClientAll(bot, false);
 }
 
 void Suite_Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 {
 	g_fPostTriggerAlertUntil = 0.0;
+	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundEnd();
+	SafeRevive_ResetAll();
 	Scavenge_ResetAll(false);
 	Trigger_ResetAll(false);
 	Witch_ResetAll(false);
@@ -404,44 +467,13 @@ void Suite_HookClient(int client)
 
 public void OnClientPutInServer(int client)
 {
-	if (client > 0 && client <= MaxClients)
-	{
-		BotAI_ClearSharedClientState(client);
-		g_fSuiteRadioCD[client] = 0.0;
-	}
-	Hazard_ClearClient(client, false);
-	Saferoom_ClearBot(client, false);
-	SafeRevive_ClearClient(client);
-	Scavenge_ClearBot(client, false);
-	Scavenge_ClearBL(client);
-	Trigger_ClearBot(client, false);
-	Trigger_ClearBL(client);
-	Witch_ClearClient(client);
-	Formation_ClearClient(client);
-	Combat_ClearBot(client);
-	Horde_ClearBot(client, false);
-
+	Suite_ResetClientAll(client, false);
 	Suite_HookClient(client);
 }
 
 public void OnClientDisconnect(int client)
 {
-	if (client > 0 && client <= MaxClients)
-	{
-		BotAI_ClearSharedClientState(client);
-		g_fSuiteRadioCD[client] = 0.0;
-	}
-	Hazard_ClearClient(client, false);
-	Saferoom_ClearBot(client, false);
-	SafeRevive_ClearClient(client);
-	Scavenge_ClearBot(client, false);
-	Scavenge_ClearBL(client);
-	Trigger_ClearBot(client, false);
-	Trigger_ClearBL(client);
-	Witch_ClearClient(client);
-	Formation_OnClientDisconnect(client);
-	Combat_ClearBot(client);
-	Horde_ClearBot(client, false);
+	Suite_ResetClientAll(client, true);
 }
 
 void Suite_OnTakeDamagePost(int victim, int attacker, int inflictor, float damage, int damagetype)
@@ -452,6 +484,7 @@ void Suite_OnTakeDamagePost(int victim, int attacker, int inflictor, float damag
 	Saferoom_OnTakeDamagePost(victim, damage);
 	Scavenge_OnTakeDamagePost(victim, damage);
 	Trigger_OnTakeDamagePost(victim, damage);
+	Witch_OnTakeDamagePost(victim, damage);
 	Formation_OnTakeDamagePost(victim, damage);
 	Combat_OnTakeDamagePost(victim, attacker, damage);
 }
@@ -470,18 +503,40 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 {
 	if (client <= 0 || client > MaxClients) return Plugin_Continue;
 
-	// Track active human firing & sneaking buttons immediately for zero-latency line-of-fire & Witch stealth awareness
-	if (!IsFakeClient(client) && IsClientInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
+	// Track active human firing, sneaking & ladder climbs, then exit immediately for non-bot clients
+	if (!IsFakeClient(client))
 	{
-		if ((buttons & IN_ATTACK) != 0)
+		if (IsClientInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR && IsPlayerAlive(client))
 		{
-			g_fHumanLastFire[client] = GetGameTime();
+			float now = GetGameTime();
+			if ((buttons & IN_ATTACK) != 0)
+			{
+				g_fHumanLastFire[client] = now;
+			}
+			if ((buttons & (IN_DUCK | IN_SPEED)) != 0)
+			{
+				g_fHumanLastSneak[client] = now;
+			}
+			if (g_bFormEnable && g_bFormLadderQueue && GetEntityMoveType(client) == MOVETYPE_LADDER && now >= g_fLadderNextRecord[client])
+			{
+				g_fLadderNextRecord[client] = now + 0.20;
+				float hPos[3];
+				GetClientAbsOrigin(client, hPos);
+				g_fHumanLastLadderPos[client]  = hPos;
+				g_fHumanLastLadderTime[client] = now;
+				Formation_RecordObservedLadder(hPos, now);
+			}
 		}
-		if ((buttons & (IN_DUCK | IN_SPEED)) != 0)
-		{
-			g_fHumanLastSneak[client] = GetGameTime();
-		}
+		return Plugin_Continue;
 	}
+
+	if (!BotAI_IsAliveBot(client)) return Plugin_Continue;
+
+	// Clear per-tick transient combat flags upfront so Priority 1~1.5 early returns never leave stale state
+	g_bCombatFlankingRiot[client]  = false;
+	g_bCombatKitingTank[client]    = false;
+	g_bCombatChargingDodge[client] = false;
+	g_bCombatSteadyStance[client]  = false;
 
 	// Priority 1: Actively holding +USE on a map button / timed switch / finale radio
 	if (Trigger_OnPlayerRunCmd(client, buttons, vel, angles))

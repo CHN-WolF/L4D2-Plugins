@@ -8,6 +8,8 @@
 //     onto her sitting/standing torso, and crowns her cleanly!
 // ====================================================================================================
 
+#define WITCH_MAX_CALM 24
+
 ConVar g_hWitchStealthEnable;
 ConVar g_hWitchCrownMode;
 ConVar g_hWitchCrownRange;
@@ -20,7 +22,7 @@ Handle g_hWitchTimer = null;
 
 // Cached calm Witches (refreshed every 0.20s -> zero per-tick FindEntityByClassname in OnPlayerRunCmd!)
 int   g_iCalmWitchCount = 0;
-float g_fCalmWitchPos[8][3];
+float g_fCalmWitchPos[WITCH_MAX_CALM][3];
 
 // Per-bot stealth tracking
 float g_fWitchStealthPos[MAXPLAYERS + 1][3];
@@ -40,6 +42,16 @@ float g_fWitchSniperNextDuckChk = 0.0;
 bool  g_bWitchSniperCanDuck     = false;
 bool  g_bWitchCrownDirect       = false;
 bool  g_bWitchCrownUsingMove    = false;
+
+// Headshot probe cache for active sniper Witch-kill (cuts 15 rays/tick down to 1 ray/tick)
+int   g_iWitchHeadCacheBot      = 0;
+int   g_iWitchHeadCacheRef      = INVALID_ENT_REFERENCE;
+float g_fWitchHeadCacheTime     = 0.0;
+float g_fWitchHeadCacheOrigin[3];
+float g_fWitchHeadCacheEye[3];
+int   g_iWitchHeadCacheIz       = -1;
+int   g_iWitchHeadCacheIfwd     = -1;
+bool  g_bWitchHeadCacheSitting  = false;
 
 // Manual !crown target, command cooldown & short unreachable-Witch blacklist
 int   g_iWitchManualRef    = INVALID_ENT_REFERENCE;
@@ -85,7 +97,7 @@ void Witch_RefreshCvars()
 void Witch_StartTimer()
 {
 	delete g_hWitchTimer;
-	g_hWitchTimer = CreateTimer(0.20, Witch_Timer_Tick, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+	g_hWitchTimer = CreateTimer(0.20, Witch_Timer_Tick, _, TIMER_REPEAT);
 }
 
 void Witch_StopTimer()
@@ -111,13 +123,18 @@ void Witch_ClearCrown(bool issueReset)
 	g_bWitchSniperCanDuck     = false;
 	g_bWitchCrownDirect       = false;
 	g_bWitchCrownUsingMove    = false;
+	g_iWitchHeadCacheBot      = 0;
+	g_iWitchHeadCacheRef      = INVALID_ENT_REFERENCE;
+	g_fWitchHeadCacheTime     = 0.0;
+	g_iWitchHeadCacheIz       = -1;
+	g_iWitchHeadCacheIfwd     = -1;
 
 	if (bot > 0 && bot <= MaxClients)
 	{
 		g_bWitchCrowning[bot] = false;
-		if (issueReset && wasMoving && BotAI_IsAliveBot(bot) && !g_bHazardEscaping[bot] && !g_bFormationRescuing[bot])
+		if (issueReset && wasMoving && BotAI_IsAliveBot(bot))
 		{
-			L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+			BotAI_SafeResetBotMove(bot, MOD_WITCH);
 		}
 	}
 }
@@ -153,6 +170,16 @@ void Witch_ClearClient(int client)
 	if (g_iWitchCrownBot == client)
 	{
 		Witch_ClearCrown(false);
+	}
+}
+
+void Witch_OnTakeDamagePost(int victim, float damage)
+{
+	if (damage > 0.0 && victim > 0 && victim == g_iWitchCrownBot && !g_bWitchCrownIsSniper && g_fWitchCrownFireStart <= 0.0)
+	{
+		int wEnt = EntRefToEntIndex(g_iWitchCrownRef);
+		if (wEnt > MaxClients) Witch_Blacklist(wEnt, 8.0);
+		Witch_ClearCrown(true);
 	}
 }
 
@@ -242,9 +269,48 @@ int Witch_GetSniperTier(int bot, int &outWpn, int &outClip, char outCls[32])
 	return tier;
 }
 
-// Probes the Witch's REAL studio HITGROUP_HEAD hitbox (hitgroup == 1) via MASK_SHOT raycast!
-// Guarantees unobstructed LOS, zero friendly-fire, AND exact head lock whether sitting, wandering, or staggering!
-bool Witch_FindHeadshotPoint(int bot, const float botEye[3], int witch, float outHeadPos[3], bool allowChestFallback)
+// Probes the Witch's REAL studio HITGROUP_HEAD hitbox (hitgroup == 1) via Handle-free MASK_SHOT raycast!
+// When useCache=true (per-tick sniper lock), re-verifies the last winning (iz, ifwd) in 1 ray before falling back to full scan.
+bool Witch_ProbeSingleHeadOffset(int bot, const float botEye[3], int witch, const float wOrig[3], const float wFwd[3],
+	float fOff, float zOff, float outPos[3], bool allowChest, float chestPos[3], bool &foundChest)
+{
+	float cand[3], dir[3], endPos[3], hitPos[3];
+	cand[0] = wOrig[0] + wFwd[0] * fOff;
+	cand[1] = wOrig[1] + wFwd[1] * fOff;
+	cand[2] = wOrig[2] + zOff;
+
+	MakeVectorFromPoints(botEye, cand, dir);
+	float len = GetVectorLength(dir);
+	if (len < 1.0) return false;
+	dir[0] /= len; dir[1] /= len; dir[2] /= len;
+
+	// Extend 28u past candidate so ray cleanly penetrates the studio head hitbox!
+	endPos[0] = cand[0] + dir[0] * 28.0;
+	endPos[1] = cand[1] + dir[1] * 28.0;
+	endPos[2] = cand[2] + dir[2] * 28.0;
+
+	TR_TraceRayFilter(botEye, endPos, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, bot);
+	if (TR_DidHit() && TR_GetEntityIndex() == witch)
+	{
+		int hitGrp = TR_GetHitGroup();
+		TR_GetEndPosition(hitPos);
+		if (hitGrp == 1) // HITGROUP_HEAD!
+		{
+			outPos[0] = hitPos[0] + dir[0] * 1.5;
+			outPos[1] = hitPos[1] + dir[1] * 1.5;
+			outPos[2] = hitPos[2] + dir[2] * 1.5;
+			return true;
+		}
+		if (allowChest && !foundChest && (hitGrp == 2 || hitGrp == 3))
+		{
+			chestPos   = hitPos;
+			foundChest = true;
+		}
+	}
+	return false;
+}
+
+bool Witch_FindHeadshotPoint(int bot, const float botEye[3], int witch, float outHeadPos[3], bool allowChestFallback, bool useCache = false)
 {
 	float wOrig[3], wAng[3], wFwd[3], wRight[3];
 	GetEntPropVector(witch, Prop_Send, "m_vecOrigin", wOrig);
@@ -267,9 +333,26 @@ bool Witch_FindHeadshotPoint(int bot, const float botEye[3], int witch, float ou
 	static const float stdZ[7]  = { 56.0, 53.0, 59.0, 49.0, 62.0, 44.0, 39.0 };
 	static const float stdF[3]  = { 3.0, 9.0, -4.0 };
 
-	float cand[3], dir[3], endPos[3], hitPos[3];
 	bool foundChest = false;
 	float chestHit[3];
+	int wRef = EntIndexToEntRef(witch);
+	float now = GetGameTime();
+
+	if (useCache && g_iWitchHeadCacheBot == bot && g_iWitchHeadCacheRef == wRef
+		&& g_bWitchHeadCacheSitting == sitting
+		&& (now - g_fWitchHeadCacheTime) <= 0.07
+		&& g_iWitchHeadCacheIz >= 0 && g_iWitchHeadCacheIz < 7
+		&& g_iWitchHeadCacheIfwd >= 0 && g_iWitchHeadCacheIfwd < 3
+		&& GetVectorDistance(wOrig, g_fWitchHeadCacheOrigin, true) <= 64.0
+		&& GetVectorDistance(botEye, g_fWitchHeadCacheEye, true) <= 256.0)
+	{
+		float zOff = sitting ? sitZ[g_iWitchHeadCacheIz] : stdZ[g_iWitchHeadCacheIz];
+		float fOff = sitting ? sitF[g_iWitchHeadCacheIfwd] : stdF[g_iWitchHeadCacheIfwd];
+		if (Witch_ProbeSingleHeadOffset(bot, botEye, witch, wOrig, wFwd, fOff, zOff, outHeadPos, allowChestFallback, chestHit, foundChest))
+		{
+			return true;
+		}
+	}
 
 	for (int iz = 0; iz < 7; iz++)
 	{
@@ -278,42 +361,21 @@ bool Witch_FindHeadshotPoint(int bot, const float botEye[3], int witch, float ou
 		for (int ifwd = 0; ifwd < fMax; ifwd++)
 		{
 			float fOff = sitting ? sitF[ifwd] : stdF[ifwd];
-			cand[0] = wOrig[0] + wFwd[0] * fOff;
-			cand[1] = wOrig[1] + wFwd[1] * fOff;
-			cand[2] = wOrig[2] + zOff;
-
-			MakeVectorFromPoints(botEye, cand, dir);
-			float len = GetVectorLength(dir);
-			if (len < 1.0) continue;
-			dir[0] /= len; dir[1] /= len; dir[2] /= len;
-
-			// Extend 28u past candidate so ray cleanly penetrates the studio head hitbox!
-			endPos[0] = cand[0] + dir[0] * 28.0;
-			endPos[1] = cand[1] + dir[1] * 28.0;
-			endPos[2] = cand[2] + dir[2] * 28.0;
-
-			Handle tr = TR_TraceRayFilterEx(botEye, endPos, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, bot);
-			bool didHit = TR_DidHit(tr);
-			int hitEnt  = didHit ? TR_GetEntityIndex(tr) : -1;
-			int hitGrp  = didHit ? TR_GetHitGroup(tr) : 0;
-			if (didHit && hitEnt == witch)
+			if (Witch_ProbeSingleHeadOffset(bot, botEye, witch, wOrig, wFwd, fOff, zOff, outHeadPos, allowChestFallback, chestHit, foundChest))
 			{
-				TR_GetEndPosition(hitPos, tr);
-				if (hitGrp == 1) // HITGROUP_HEAD!
+				if (useCache)
 				{
-					delete tr;
-					outHeadPos[0] = hitPos[0] + dir[0] * 1.5;
-					outHeadPos[1] = hitPos[1] + dir[1] * 1.5;
-					outHeadPos[2] = hitPos[2] + dir[2] * 1.5;
-					return true;
+					g_iWitchHeadCacheBot     = bot;
+					g_iWitchHeadCacheRef     = wRef;
+					g_fWitchHeadCacheTime    = now;
+					g_fWitchHeadCacheOrigin  = wOrig;
+					g_fWitchHeadCacheEye     = botEye;
+					g_iWitchHeadCacheIz      = iz;
+					g_iWitchHeadCacheIfwd    = ifwd;
+					g_bWitchHeadCacheSitting = sitting;
 				}
-				if (allowChestFallback && !foundChest && (hitGrp == 2 || hitGrp == 3))
-				{
-					chestHit   = hitPos;
-					foundChest = true;
-				}
+				return true;
 			}
-			delete tr;
 		}
 	}
 
@@ -533,13 +595,13 @@ Action Witch_Timer_Tick(Handle timer)
 	}
 
 	// Collect all alive calm Witches in one fast pass & refresh module cache for OnPlayerRunCmd
-	int calmWitches[8];
-	float calmPos[8][3];
-	float calmRage[8];
+	int calmWitches[WITCH_MAX_CALM];
+	float calmPos[WITCH_MAX_CALM][3];
+	float calmRage[WITCH_MAX_CALM];
 	int calmCount = 0;
 
 	int ent = -1;
-	while ((ent = FindEntityByClassname(ent, "witch")) != -1 && calmCount < 8)
+	while ((ent = FindEntityByClassname(ent, "witch")) != -1 && calmCount < WITCH_MAX_CALM)
 	{
 		if (!Witch_IsAliveCalm(ent)) continue;
 		calmWitches[calmCount] = ent;
@@ -607,7 +669,7 @@ Action Witch_Timer_Tick(Handle timer)
 					if (g_bWitchCrownUsingMove)
 					{
 						g_bWitchCrownUsingMove = false;
-						L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+						BotAI_SafeResetBotMove(bot, MOD_WITCH);
 					}
 				}
 			}
@@ -627,7 +689,8 @@ Action Witch_Timer_Tick(Handle timer)
 				{
 					valid = false;
 				}
-				else if ((now - g_fWitchCrownStart) > 8.5 && dist > 65.0)
+				else if ((g_fWitchCrownFireStart <= 0.0 && (now - g_fWitchCrownStart) > 7.5)
+					|| (g_fWitchCrownFireStart > 0.0 && (now - g_fWitchCrownFireStart) > 2.0))
 				{
 					Witch_Blacklist(wEnt, 15.0);
 					valid = false;
@@ -654,7 +717,7 @@ Action Witch_Timer_Tick(Handle timer)
 						if (g_bWitchCrownUsingMove)
 						{
 							g_bWitchCrownUsingMove = false;
-							L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+							BotAI_SafeResetBotMove(bot, MOD_WITCH);
 						}
 					}
 					else if (!g_bWitchCrownUsingMove || (now - g_fWitchCrownLastMove) >= 0.60)
@@ -704,7 +767,7 @@ Action Witch_Timer_Tick(Handle timer)
 			bool humanNearForShotgun = (isManual || isEmergency || Witch_IsHumanNearWitch(calmPos[w], shotgunRange + 80.0));
 			bool humanNearForSniper  = (isManual || isEmergency || Witch_IsHumanNearWitch(calmPos[w], sniperMaxRng + 120.0));
 
-			bool witchNavSafe = !SafeRevive_IsHazardNear(calmPos[w], 25600.0);
+			bool witchNavSafe = !BotAI_IsHazardNear(calmPos[w], 25600.0);
 			if (witchNavSafe)
 			{
 				Address wArea = L4D_GetNearestNavArea(calmPos[w], 64.0, false, false, false, TEAM_SURVIVOR);
@@ -810,7 +873,7 @@ Action Witch_Timer_Tick(Handle timer)
 	}
 
 	// Step 3: Stealth Bypass State for all non-crowning bots near any calm Witch!
-	float bPos[3];
+	float bPos[3], bEye[3], wChest[3];
 	for (int b = 1; b <= MaxClients; b++)
 	{
 		g_bWitchStealth[b]     = false;
@@ -820,6 +883,7 @@ Action Witch_Timer_Tick(Handle timer)
 		if (L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
 
 		GetClientAbsOrigin(b, bPos);
+		GetClientEyePosition(b, bEye);
 		float bestD = 360.0;
 		int nearIdx = -1;
 		for (int w = 0; w < calmCount; w++)
@@ -828,6 +892,15 @@ Action Witch_Timer_Tick(Handle timer)
 			float d = BotAI_GetDistXY(bPos, calmPos[w]);
 			if (d < bestD)
 			{
+				// Skip bots separated from Witch by solid apartment/saferoom walls (no LOS AND far nav walk around)
+				wChest[0] = calmPos[w][0];
+				wChest[1] = calmPos[w][1];
+				wChest[2] = calmPos[w][2] + 34.0;
+				if (!BotAI_HasSightLOS(b, bEye, wChest, calmWitches[w]))
+				{
+					float navD = L4D2_NavAreaTravelDistance(bPos, calmPos[w], false);
+					if (navD < 0.0 || navD > 340.0) continue;
+				}
 				bestD = d;
 				nearIdx = w;
 			}
@@ -930,7 +1003,7 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 
 		bool alreadyFired = (g_fWitchCrownFireStart > 0.0);
 		float headTarget[3];
-		bool locked = Witch_FindHeadshotPoint(client, botEye, wEnt, headTarget, alreadyFired);
+		bool locked = Witch_FindHeadshotPoint(client, botEye, wEnt, headTarget, alreadyFired, true);
 		if (!locked)
 		{
 			buttons &= ~IN_ATTACK;
@@ -974,8 +1047,9 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 			return true;
 		}
 
+		bool inReload = (HasEntProp(snWpn, Prop_Send, "m_bInReload") && GetEntProp(snWpn, Prop_Send, "m_bInReload") != 0);
 		float nextAtk = HasEntProp(snWpn, Prop_Send, "m_flNextPrimaryAttack") ? GetEntPropFloat(snWpn, Prop_Send, "m_flNextPrimaryAttack") : 0.0;
-		if (now >= g_fWitchCrownNextRelease && now >= nextAtk)
+		if (!inReload && now >= g_fWitchCrownNextRelease && now >= nextAtk)
 		{
 			if (!alreadyFired) g_fWitchCrownFireStart = now;
 			buttons |= IN_ATTACK;
@@ -1016,17 +1090,19 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 	// Always keep flashlight off during approach!
 	Witch_TurnOffFlashlight(client);
 
-	float desiredAng[3];
-	BotAI_GetAimAngles(botEye, wAim, desiredAng);
-
-	// Fast, locked tracking onto Witch's center-mass
-	angles[0] = desiredAng[0];
-	angles[1] = desiredAng[1];
-	angles[2] = 0.0;
-	TeleportEntity(client, NULL_VECTOR, desiredAng, NULL_VECTOR);
-
 	float pointBlankDist = (g_iWitchCrownWpnTier == 2) ? 48.0 : 42.0;
 	bool emergencyBlast  = (rage >= 0.99 && distXY <= 115.0);
+
+	// Fast, locked tracking onto Witch only when at close range or walking directly (never snap-turn mid NavMesh cornering)
+	if (g_bWitchCrownDirect || distXY <= 115.0)
+	{
+		float desiredAng[3];
+		BotAI_GetAimAngles(botEye, wAim, desiredAng);
+		angles[0] = desiredAng[0];
+		angles[1] = desiredAng[1];
+		angles[2] = 0.0;
+		TeleportEntity(client, NULL_VECTOR, desiredAng, NULL_VECTOR);
+	}
 
 	if ((distXY <= pointBlankDist || emergencyBlast) && FloatAbs(wPos[2] - botPos[2]) <= 56.0)
 	{
@@ -1046,16 +1122,15 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 		bool teammateInFront = false;
 		if (!emergencyBlast)
 		{
-			Handle trFF = TR_TraceRayFilterEx(botEye, wAim, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, client);
-			if (TR_DidHit(trFF))
+			TR_TraceRayFilter(botEye, wAim, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_NoSelf, client);
+			if (TR_DidHit())
 			{
-				int hit = TR_GetEntityIndex(trFF);
+				int hit = TR_GetEntityIndex();
 				if (hit > 0 && hit <= MaxClients && IsClientInGame(hit) && GetClientTeam(hit) == TEAM_SURVIVOR)
 				{
 					teammateInFront = true;
 				}
 			}
-			delete trFF;
 		}
 
 		if (teammateInFront)
@@ -1064,10 +1139,20 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 			return true;
 		}
 
-		if (g_fWitchCrownFireStart <= 0.0) g_fWitchCrownFireStart = now;
+		bool inReload = (HasEntProp(shotWpn, Prop_Send, "m_bInReload") && GetEntProp(shotWpn, Prop_Send, "m_bInReload") != 0);
+		float nextAtk = HasEntProp(shotWpn, Prop_Send, "m_flNextPrimaryAttack") ? GetEntPropFloat(shotWpn, Prop_Send, "m_flNextPrimaryAttack") : 0.0;
+		if (inReload && !emergencyBlast)
+		{
+			buttons &= ~IN_ATTACK;
+			return true;
+		}
+		if (g_fWitchCrownFireStart <= 0.0 && (emergencyBlast || now >= nextAtk))
+		{
+			g_fWitchCrownFireStart = now;
+		}
 
 		// Wait 1 tick (~0.04s) for crouch + aim to settle before pulling the trigger (instant if already raging!)
-		if (emergencyBlast || (now - g_fWitchCrownFireStart) >= 0.04)
+		if (emergencyBlast || (g_fWitchCrownFireStart > 0.0 && (now - g_fWitchCrownFireStart) >= 0.04 && now >= nextAtk))
 		{
 			buttons |= IN_ATTACK;
 		}
@@ -1088,17 +1173,9 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 		float len = SquareRoot(dx * dx + dy * dy);
 		if (len > 1.0)
 		{
-			dx /= len;
-			dy /= len;
-
-			float yawOnly[3], fwd[3], right[3];
-			yawOnly[0] = 0.0; yawOnly[1] = angles[1]; yawOnly[2] = 0.0;
-			GetAngleVectors(yawOnly, fwd, right, NULL_VECTOR);
-
 			// Move swiftly once close (< 190u) so we reach point-blank before rage hits 1.0!
 			float spd = (len < 190.0) ? 245.0 : 210.0;
-			vel[0] = (dx * fwd[0] + dy * fwd[1]) * spd;
-			vel[1] = (dx * right[0] + dy * right[1]) * spd;
+			BotAI_SetWorldMoveDir(angles, dx / len, dy / len, spd, vel);
 			buttons &= ~(IN_DUCK | IN_SPEED);
 		}
 	}
@@ -1157,11 +1234,28 @@ bool Witch_OnPlayerRunCmd_Stealth(int client, int &buttons, float vel[3], const 
 
 		if (dXY < 145.0)
 		{
-			// Too close to a calm Witch -> gently back out quietly!
-			float bx = awayX * 95.0;
-			float by = awayY * 95.0;
-			vel[0] = bx * fwd[0]   + by * fwd[1];
-			vel[1] = bx * right[0] + by * right[1];
+			// Too close to a calm Witch -> verify walkable ledge/hazard-free backout (or tangential step) before moving!
+			float stepDir[2];
+			stepDir[0] = awayX; stepDir[1] = awayY;
+			if (BotAI_IsSafeLateralStep(client, bPos, stepDir, 44.0))
+			{
+				BotAI_SetWorldMoveDir(angles, awayX, awayY, 95.0, vel);
+				return true;
+			}
+			stepDir[0] = -awayY; stepDir[1] = awayX;
+			if (BotAI_IsSafeLateralStep(client, bPos, stepDir, 44.0))
+			{
+				BotAI_SetWorldMoveDir(angles, -awayY, awayX, 95.0, vel);
+				return true;
+			}
+			stepDir[0] = awayY; stepDir[1] = -awayX;
+			if (BotAI_IsSafeLateralStep(client, bPos, stepDir, 44.0))
+			{
+				BotAI_SetWorldMoveDir(angles, awayY, -awayX, 95.0, vel);
+				return true;
+			}
+			vel[0] = 0.0;
+			vel[1] = 0.0;
 			return true;
 		}
 
@@ -1180,8 +1274,7 @@ bool Witch_OnPlayerRunCmd_Stealth(int client, int &buttons, float vel[3], const 
 					wVx = (wVx / spd) * maxSpd;
 					wVy = (wVy / spd) * maxSpd;
 				}
-				vel[0] = wVx * fwd[0]   + wVy * fwd[1];
-				vel[1] = wVx * right[0] + wVy * right[1];
+				BotAI_SetWorldMoveVelocity(angles, wVx, wVy, vel);
 				return true;
 			}
 		}
@@ -1193,8 +1286,7 @@ bool Witch_OnPlayerRunCmd_Stealth(int client, int &buttons, float vel[3], const 
 	{
 		wVx = (wVx / spd) * cap;
 		wVy = (wVy / spd) * cap;
-		vel[0] = wVx * fwd[0]   + wVy * fwd[1];
-		vel[1] = wVx * right[0] + wVy * right[1];
+		BotAI_SetWorldMoveVelocity(angles, wVx, wVy, vel);
 		changed = true;
 	}
 
@@ -1212,6 +1304,11 @@ Action Witch_Cmd_Crown(int client, int args)
 	if (g_iWitchCrownMode <= 0)
 	{
 		PrintToChat(client, "\x04[女巫] \x01当前已关闭秒杀女巫功能 (l4d2_bot_ai_witch_crown = 0)。");
+		return Plugin_Handled;
+	}
+	if (!L4D_HasAnySurvivorLeftSafeArea())
+	{
+		PrintToChat(client, "\x04[女巫] \x01请先离开初始安全屋后再使用 !crown。");
 		return Plugin_Handled;
 	}
 
@@ -1240,6 +1337,18 @@ Action Witch_Cmd_Crown(int client, int args)
 	}
 
 	GetEntPropVector(bestWitch, Prop_Send, "m_vecOrigin", wPos);
+	if (Witch_HasAnyTankOrPinNear(wPos, 480.0))
+	{
+		PrintToChat(client, "\x04[女巫] \x01附近有 Tank 或队友被控，暂不执行 !crown。");
+		return Plugin_Handled;
+	}
+
+	bool witchNavSafe = !BotAI_IsHazardNear(wPos, 25600.0);
+	if (witchNavSafe)
+	{
+		Address wArea = L4D_GetNearestNavArea(wPos, 64.0, false, false, false, TEAM_SURVIVOR);
+		if (wArea == Address_Null || L4D_NavArea_IsBlocked(wArea, TEAM_SURVIVOR, false)) witchNavSafe = false;
+	}
 
 	bool hasShotgunBot = false;
 	bool hasSniperBot  = false;
@@ -1247,6 +1356,10 @@ Action Witch_Cmd_Crown(int client, int args)
 	for (int b = 1; b <= MaxClients; b++)
 	{
 		if (!BotAI_IsAliveBot(b) || L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
+		if (GetEntityMoveType(b) == MOVETYPE_LADDER || g_bHazardEscaping[b] || g_bFormationRescuing[b]
+			|| g_bTriggerActive[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b])
+			continue;
+
 		int wpn, clip;
 		char cls[32];
 
@@ -1255,14 +1368,15 @@ Action Witch_Cmd_Crown(int client, int args)
 		if (dist > 950.0) continue;
 
 		int sTier = Witch_GetShotgunTier(b, wpn, clip, cls);
-		if (sTier > 0 && ((sTier == 2 && clip >= 2) || (sTier == 1 && clip >= 1)) && FloatAbs(bPos[2] - wPos[2]) <= 96.0 && dist <= 900.0)
+		if (witchNavSafe && sTier > 0 && ((sTier == 2 && clip >= 2) || (sTier == 1 && clip >= 1)) && FloatAbs(bPos[2] - wPos[2]) <= 96.0 && dist <= 900.0)
 		{
 			hasShotgunBot = true;
 		}
 
 		int snTier = Witch_GetSniperTier(b, wpn, clip, cls);
 		int minSnClip = (snTier >= 3) ? 5 : ((snTier == 2) ? 3 : 4);
-		if (snTier > 0 && clip >= minSnClip && dist >= 180.0 && FloatAbs(bPos[2] - wPos[2]) <= 260.0)
+		float minSnDist = (snTier >= 3) ? 180.0 : 240.0;
+		if (snTier > 0 && clip >= minSnClip && dist >= minSnDist && FloatAbs(bPos[2] - wPos[2]) <= 260.0)
 		{
 			GetClientEyePosition(b, bEye);
 			if (Witch_FindHeadshotPoint(b, bEye, bestWitch, headProbe, false))

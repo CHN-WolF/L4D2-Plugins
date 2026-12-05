@@ -42,7 +42,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.9.0` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.9.1` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands

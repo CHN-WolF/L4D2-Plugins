@@ -13,7 +13,8 @@ ConVar g_hRevCICount;
 bool  g_bRevEnable = true;
 bool  g_bHasActionsExt = false;
 bool  g_bHasActionHandleNative = false;
-int   g_iRevFriendOffset = 0x34;
+bool  g_bRevOffsetReady = false;
+int   g_iRevFriendOffset = 52;
 float g_fRevTankSqr   = 422500.0;
 float g_fRevWitchSqr  = 202500.0;
 float g_fRevHazardSqr = 32400.0;
@@ -22,6 +23,7 @@ float g_fRevCISqr     = 40000.0;
 int   g_iRevCICount   = 6;
 
 float g_fRevNextCheck[MAXPLAYERS + 1];
+bool  g_bRevLastBlocked[MAXPLAYERS + 1];
 
 void SafeRevive_Init()
 {
@@ -45,8 +47,20 @@ void SafeRevive_Init()
 	if (gd != null)
 	{
 		int off = gd.GetOffset("SurvivorReviveFriend::m_friend");
-		if (off != -1) g_iRevFriendOffset = off;
+		if (off > 0)
+		{
+			g_iRevFriendOffset = off;
+			g_bRevOffsetReady  = true;
+		}
+		else
+		{
+			LogError("[BotAISuite] Gamedata offset SurvivorReviveFriend::m_friend missing; falling back to m_reviveTarget.");
+		}
 		delete gd;
+	}
+	else
+	{
+		LogError("[BotAISuite] Unable to open gamedata/%s.txt for Safe Revive; falling back to m_reviveTarget.", SUITE_GAMEDATA);
 	}
 
 	SafeRevive_OnLibrariesChanged();
@@ -84,62 +98,76 @@ void SafeRevive_ResetAll()
 {
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		g_fRevNextCheck[i] = 0.0;
+		g_fRevNextCheck[i]   = 0.0;
+		g_bRevLastBlocked[i] = false;
 	}
 }
 
 void SafeRevive_ClearClient(int client)
 {
-	if (client > 0 && client <= MaxClients) g_fRevNextCheck[client] = 0.0;
+	if (client > 0 && client <= MaxClients)
+	{
+		g_fRevNextCheck[client]   = 0.0;
+		g_bRevLastBlocked[client] = false;
+	}
 }
 
 public void OnActionCreated(BehaviorAction action, int actor, const char[] name)
 {
-	if (!g_bRevEnable || !g_bHasActionsExt || actor <= 0 || actor > MaxClients) return;
-	if (strncmp(name, "Survivor", 8) != 0) return;
+	if (!g_bHasActionsExt || !BotAI_IsAliveBot(actor)) return;
 
-	if (strcmp(name[8], "ReviveFriend") == 0 || strcmp(name[8], "LiberateBesiegedFriend") == 0)
+	// Only guard incap/ledge revives; NEVER block liberating pinned teammates (SurvivorLiberateBesiegedFriend)!
+	if (strcmp(name, "SurvivorReviveFriend") == 0)
 	{
 		action.OnStartPost  = SafeRevive_OnActionStartPost;
 		action.OnUpdatePost = SafeRevive_OnActionUpdatePost;
 	}
 }
 
-Action SafeRevive_OnActionStartPost(BehaviorAction action, int actor, BehaviorAction priorAction, ActionResult result)
+Action SafeRevive_EvalActionCached(BehaviorAction action, int actor, ActionResult result)
 {
 	if (!g_bRevEnable || !BotAI_IsAliveBot(actor)) return Plugin_Continue;
+	if (result.type != CONTINUE) return Plugin_Continue; // Never overwrite CHANGE_TO / SUSPEND_FOR and leak sub-actions!
 
-	int target = SafeRevive_GetActionTarget(action);
-	if (SafeRevive_ShouldBlock(actor, target))
+	float now = GetGameTime();
+	bool blocked = g_bRevLastBlocked[actor];
+	if (now >= g_fRevNextCheck[actor])
+	{
+		g_fRevNextCheck[actor]   = now + 0.25;
+		int target               = SafeRevive_GetActionTarget(action, actor);
+		blocked                  = SafeRevive_ShouldBlock(actor, target);
+		g_bRevLastBlocked[actor] = blocked;
+	}
+
+	if (blocked)
 	{
 		result.type = DONE;
 		return Plugin_Changed;
 	}
 	return Plugin_Continue;
+}
+
+Action SafeRevive_OnActionStartPost(BehaviorAction action, int actor, BehaviorAction priorAction, ActionResult result)
+{
+	return SafeRevive_EvalActionCached(action, actor, result);
 }
 
 Action SafeRevive_OnActionUpdatePost(BehaviorAction action, int actor, float interval, ActionResult result)
 {
-	if (!g_bRevEnable || !BotAI_IsAliveBot(actor)) return Plugin_Continue;
-
-	float now = GetGameTime();
-	if (now < g_fRevNextCheck[actor]) return Plugin_Continue;
-	g_fRevNextCheck[actor] = now + 0.25;
-
-	int target = SafeRevive_GetActionTarget(action);
-	if (SafeRevive_ShouldBlock(actor, target))
-	{
-		result.type = DONE;
-		return Plugin_Changed;
-	}
-	return Plugin_Continue;
+	return SafeRevive_EvalActionCached(action, actor, result);
 }
 
-int SafeRevive_GetActionTarget(BehaviorAction action)
+int SafeRevive_GetActionTarget(BehaviorAction action, int actor)
 {
-	int target = g_bHasActionHandleNative
-		? action.GetHandleEntity(g_iRevFriendOffset)
-		: (action.Get(g_iRevFriendOffset) & 0xFFF);
+	int target = 0;
+	if (g_bRevOffsetReady && g_bHasActionHandleNative)
+	{
+		target = action.GetHandleEntity(g_iRevFriendOffset);
+	}
+	if (target <= 0 && actor > 0 && actor <= MaxClients && IsClientInGame(actor))
+	{
+		target = GetEntPropEnt(actor, Prop_Send, "m_reviveTarget");
+	}
 	if (target > 0 && target <= MaxClients && IsClientInGame(target) && GetClientTeam(target) == TEAM_SURVIVOR && IsPlayerAlive(target))
 	{
 		return target;
@@ -147,43 +175,19 @@ int SafeRevive_GetActionTarget(BehaviorAction action)
 	return 0;
 }
 
-bool SafeRevive_IsHazardNear(const float pos[3], float rangeSqr)
-{
-	float entPos[3];
-	int ent = -1;
-	while ((ent = FindEntityByClassname(ent, "insect_swarm")) != -1)
-	{
-		if (IsValidEntity(ent))
-		{
-			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", entPos);
-			if (FloatAbs(entPos[2] - pos[2]) <= 96.0 && GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
-		}
-	}
-
-	ent = -1;
-	while ((ent = FindEntityByClassname(ent, "inferno")) != -1)
-	{
-		if (IsValidEntity(ent))
-		{
-			GetEntPropVector(ent, Prop_Send, "m_vecOrigin", entPos);
-			if (FloatAbs(entPos[2] - pos[2]) <= 96.0 && GetVectorDistance(pos, entPos, true) <= rangeSqr) return true;
-		}
-	}
-	return false;
-}
-
 bool SafeRevive_ShouldBlock(int actor, int target)
 {
-	if (!g_bRevEnable) return false;
-	if (target > 0 && L4D_IsPlayerPinned(target)) return false;
-	if (actor > 0 && actor <= MaxClients && g_bHazardEscaping[actor]) return true;
+	if (!g_bRevEnable || !BotAI_IsAliveBot(actor)) return false;
+
+	bool hasTarget = (target > 0 && target <= MaxClients && IsClientInGame(target) && GetClientTeam(target) == TEAM_SURVIVOR && IsPlayerAlive(target));
+	if (hasTarget && L4D_IsPlayerPinned(target)) return false;
+	if (g_bHazardEscaping[actor]) return true;
 
 	float actorPos[3], actorEye[3], targetPos[3];
 	GetClientAbsOrigin(actor, actorPos);
 	GetClientEyePosition(actor, actorEye);
 
-	bool hasTarget = (target > 0);
-	bool isLedge   = false;
+	bool isLedge = false;
 	if (hasTarget)
 	{
 		GetClientAbsOrigin(target, targetPos);
@@ -196,7 +200,7 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 		for (int i = 1; i <= MaxClients; i++)
 		{
 			if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_INFECTED || !IsPlayerAlive(i)) continue;
-			if (GetEntProp(i, Prop_Send, "m_isGhost") != 0) continue;
+			if (GetEntProp(i, Prop_Send, "m_isGhost") != 0 || L4D_IsPlayerIncapacitated(i)) continue;
 
 			int zClass = GetEntProp(i, Prop_Send, "m_zombieClass");
 			bool isTank = (zClass == ZOMBIE_TANK);
@@ -242,8 +246,9 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 		while ((witch = FindEntityByClassname(witch, "witch")) != -1)
 		{
 			if (!IsValidEntity(witch)) continue;
-			if (GetEntPropFloat(witch, Prop_Send, "m_rage") < 0.99) continue;
+			if (HasEntProp(witch, Prop_Data, "m_lifeState") && GetEntProp(witch, Prop_Data, "m_lifeState") != 0) continue;
 			if (HasEntProp(witch, Prop_Data, "m_iHealth") && GetEntProp(witch, Prop_Data, "m_iHealth") <= 0) continue;
+			if (GetEntPropFloat(witch, Prop_Send, "m_rage") < 0.99) continue;
 
 			GetEntPropVector(witch, Prop_Send, "m_vecOrigin", witchPos);
 			if (FloatAbs(witchPos[2] - actorPos[2]) > 160.0 && (!hasTarget || FloatAbs(witchPos[2] - targetPos[2]) > 160.0)) continue;
@@ -254,8 +259,7 @@ bool SafeRevive_ShouldBlock(int actor, int target)
 
 	if (g_fRevHazardSqr > 0.0)
 	{
-		if (SafeRevive_IsHazardNear(actorPos, g_fRevHazardSqr)) return true;
-		if (hasTarget && SafeRevive_IsHazardNear(targetPos, g_fRevHazardSqr)) return true;
+		if (BotAI_AreEitherHazardNear(actorPos, hasTarget, targetPos, g_fRevHazardSqr)) return true;
 	}
 
 	if (g_iRevCICount > 0)

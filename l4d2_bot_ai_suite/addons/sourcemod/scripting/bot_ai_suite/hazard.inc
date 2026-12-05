@@ -18,13 +18,17 @@ float g_fHazSafeDistSqr = 9216.0;
 float g_fHazCooldown = 1.2;
 float g_fHazMaxTime  = 1.8;
 
-bool          g_bHazGamedataReady = false;
+bool          g_bHazDamagingOffsetReady = false;
+bool          g_bHazDetourReady = false;
 Handle        g_hHazMarkNavBlocked = null;
 DynamicDetour g_hHazDetourInferno = null;
 int           g_iHazOffsetDamagingTick = 112;
+ArrayList     g_hHazBfsAdjList = null;
 
 float  g_fHazNextEscape[MAXPLAYERS + 1];
+float  g_fHazEscapeStart[MAXPLAYERS + 1];
 float  g_fHazEscapeEnd[MAXPLAYERS + 1];
+float  g_fHazLastMoveCmd[MAXPLAYERS + 1];
 float  g_fHazEscapeTarget[MAXPLAYERS + 1][3];
 Handle g_hHazEscapeTimer[MAXPLAYERS + 1];
 
@@ -46,6 +50,8 @@ void Hazard_Init()
 	g_hHazCooldown.AddChangeHook(Hazard_OnCvarChanged);
 	g_hHazMaxTime.AddChangeHook(Hazard_OnCvarChanged);
 
+	g_hHazBfsAdjList = new ArrayList();
+
 	// Soft-load gamedata & DHooks detour so missing gamedata never breaks other modules
 	GameData gd = new GameData(SUITE_GAMEDATA);
 	if (gd == null)
@@ -55,9 +61,14 @@ void Hazard_Init()
 	}
 
 	int off = gd.GetOffset("CNavArea::m_damagingTickCount");
-	if (off != -1)
+	if (off > 0)
 	{
 		g_iHazOffsetDamagingTick = off;
+		g_bHazDamagingOffsetReady = true;
+	}
+	else
+	{
+		LogError("[BotAISuite] Gamedata offset CNavArea::m_damagingTickCount missing; m_damagingTickCount check disabled.");
 	}
 
 	StartPrepSDKCall(SDKCall_Raw);
@@ -67,6 +78,14 @@ void Hazard_Init()
 		PrepSDKCall_AddParameter(SDKType_CBaseEntity, SDKPass_Pointer, VDECODE_FLAG_ALLOWNULL);
 		PrepSDKCall_AddParameter(SDKType_Bool, SDKPass_Plain);
 		g_hHazMarkNavBlocked = EndPrepSDKCall();
+		if (g_hHazMarkNavBlocked == null)
+		{
+			LogError("[BotAISuite] Failed to finalize SDKCall for CNavArea::MarkAsBlocked.");
+		}
+	}
+	else
+	{
+		LogError("[BotAISuite] Gamedata signature CNavArea::MarkAsBlocked missing.");
 	}
 
 	if (g_hHazMarkNavBlocked != null && GetFeatureStatus(FeatureType_Native, "DynamicDetour.DynamicDetour") == FeatureStatus_Available)
@@ -77,17 +96,25 @@ void Hazard_Init()
 			g_hHazDetourInferno.AddParam(HookParamType_Int);
 			if (g_hHazDetourInferno.Enable(Hook_Post, Hazard_DTR_OnInfernoTouchNavArea))
 			{
-				g_bHazGamedataReady = true;
+				g_bHazDetourReady = true;
 			}
 			else
 			{
 				LogError("[BotAISuite] Failed to enable CInferno::IsTouching<CNavArea> detour.");
+				delete g_hHazDetourInferno;
+				delete g_hHazMarkNavBlocked;
 			}
 		}
 		else
 		{
 			LogError("[BotAISuite] Failed to setup CInferno::IsTouching<CNavArea> signature.");
+			delete g_hHazDetourInferno;
+			delete g_hHazMarkNavBlocked;
 		}
+	}
+	else
+	{
+		delete g_hHazMarkNavBlocked;
 	}
 
 	delete gd;
@@ -97,11 +124,16 @@ void Hazard_Shutdown()
 {
 	if (g_hHazDetourInferno != null)
 	{
-		g_hHazDetourInferno.Disable(Hook_Post, Hazard_DTR_OnInfernoTouchNavArea);
+		if (g_bHazDetourReady)
+		{
+			g_hHazDetourInferno.Disable(Hook_Post, Hazard_DTR_OnInfernoTouchNavArea);
+		}
 		delete g_hHazDetourInferno;
 	}
 	delete g_hHazMarkNavBlocked;
-	g_bHazGamedataReady = false;
+	delete g_hHazBfsAdjList;
+	g_bHazDamagingOffsetReady = false;
+	g_bHazDetourReady         = false;
 }
 
 void Hazard_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -140,15 +172,17 @@ void Hazard_ClearClient(int client, bool issueReset)
 	if (client <= 0 || client > MaxClients) return;
 
 	delete g_hHazEscapeTimer[client];
-	g_fHazNextEscape[client] = 0.0;
-	g_fHazEscapeEnd[client]  = 0.0;
+	g_fHazNextEscape[client]  = 0.0;
+	g_fHazEscapeStart[client] = 0.0;
+	g_fHazEscapeEnd[client]   = 0.0;
+	g_fHazLastMoveCmd[client] = 0.0;
 
 	if (g_bHazardEscaping[client])
 	{
 		g_bHazardEscaping[client] = false;
-		if (issueReset && BotAI_IsAliveBot(client))
+		if (issueReset)
 		{
-			L4D2_CommandABot(client, 0, BOT_CMD_RESET);
+			BotAI_SafeResetBotMove(client, MOD_HAZARD);
 		}
 	}
 }
@@ -166,39 +200,37 @@ bool Hazard_IsEntityAllowed(int entity)
 
 bool Hazard_IsActiveBot(int client)
 {
-	return (BotAI_IsAliveBot(client) && !L4D_IsPlayerIncapacitated(client) && !L4D_IsPlayerPinned(client));
+	return (BotAI_IsAliveBot(client) && !L4D_IsPlayerIncapacitated(client) && !L4D_IsPlayerPinned(client)
+		&& !L4D_IsPlayerHangingFromLedge(client) && GetEntityMoveType(client) != MOVETYPE_LADDER);
 }
 
 bool Hazard_IsNavAreaDamaging(Address navArea)
 {
-	if (navArea == Address_Null || !g_bHazGamedataReady) return false;
+	if (navArea == Address_Null || !g_bHazDamagingOffsetReady) return false;
 	int tickCount = LoadFromAddress(navArea + view_as<Address>(g_iHazOffsetDamagingTick), NumberType_Int32);
 	return (GetGameTickCount() <= tickCount);
 }
 
-void Hazard_GetClosestPointOnNavArea(Address navArea, const float pos[3], float outPoint[3])
-{
-	float nw[3], se[3];
-	L4D_NavArea_GetCorner(navArea, NORTH_WEST, nw);
-	L4D_NavArea_GetCorner(navArea, SOUTH_EAST, se);
-
-	float minX = (nw[0] < se[0]) ? nw[0] : se[0];
-	float maxX = (nw[0] > se[0]) ? nw[0] : se[0];
-	float minY = (nw[1] < se[1]) ? nw[1] : se[1];
-	float maxY = (nw[1] > se[1]) ? nw[1] : se[1];
-
-	outPoint[0] = (pos[0] < minX) ? minX : ((pos[0] > maxX) ? maxX : pos[0]);
-	outPoint[1] = (pos[1] < minY) ? minY : ((pos[1] > maxY) ? maxY : pos[1]);
-	outPoint[2] = L4D_NavArea_GetZ(navArea, outPoint);
-}
-
 MRESReturn Hazard_DTR_OnInfernoTouchNavArea(int iInferno, DHookReturn hReturn, DHookParam hParams)
 {
-	if (!g_bHazEnable || !g_bHazGamedataReady || !hReturn.Value) return MRES_Ignored;
+	if (!g_bHazEnable || !g_bHazDetourReady || !hReturn.Value) return MRES_Ignored;
 	if (!Hazard_IsEntityAllowed(iInferno)) return MRES_Ignored;
 
 	Address navArea = view_as<Address>(hParams.Get(1));
-	if (navArea == Address_Null) return MRES_Ignored;
+	if (navArea == Address_Null || L4D_NavArea_IsBlocked(navArea, TEAM_SURVIVOR, false)) return MRES_Ignored;
+
+	// Hoist NavArea AABB corners once outside the client loop
+	float minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
+	if (g_fHazSafeDistSqr > 0.0)
+	{
+		float nw[3], se[3];
+		L4D_NavArea_GetCorner(navArea, NORTH_WEST, nw);
+		L4D_NavArea_GetCorner(navArea, SOUTH_EAST, se);
+		minX = (nw[0] < se[0]) ? nw[0] : se[0];
+		maxX = (nw[0] > se[0]) ? nw[0] : se[0];
+		minY = (nw[1] < se[1]) ? nw[1] : se[1];
+		maxY = (nw[1] > se[1]) ? nw[1] : se[1];
+	}
 
 	float botPos[3], closestPos[3];
 	for (int i = 1; i <= MaxClients; i++)
@@ -209,7 +241,9 @@ MRESReturn Hazard_DTR_OnInfernoTouchNavArea(int iInferno, DHookReturn hReturn, D
 		if (g_fHazSafeDistSqr > 0.0)
 		{
 			GetClientAbsOrigin(i, botPos);
-			Hazard_GetClosestPointOnNavArea(navArea, botPos, closestPos);
+			closestPos[0] = (botPos[0] < minX) ? minX : ((botPos[0] > maxX) ? maxX : botPos[0]);
+			closestPos[1] = (botPos[1] < minY) ? minY : ((botPos[1] > maxY) ? maxY : botPos[1]);
+			closestPos[2] = L4D_NavArea_GetZ(navArea, closestPos);
 			if (GetVectorDistance(botPos, closestPos, true) <= g_fHazSafeDistSqr)
 			{
 				return MRES_Ignored;
@@ -224,11 +258,14 @@ MRESReturn Hazard_DTR_OnInfernoTouchNavArea(int iInferno, DHookReturn hReturn, D
 void Hazard_OnTakeDamagePost(int victim, int inflictor, float damage)
 {
 	if (!g_bHazEnable || !g_bHazEscape || damage <= 0.0) return;
+	if (g_bHazardEscaping[victim]) return;
 	if (!Hazard_IsActiveBot(victim)) return;
 	if (!Hazard_IsEntityAllowed(inflictor)) return;
 
 	float now = GetGameTime();
 	if (now < g_fHazNextEscape[victim]) return;
+
+	BotAI_InvalidateHazardCache();
 
 	float escapePos[3];
 	if (!Hazard_FindSafeEscapePos(victim, inflictor, escapePos))
@@ -237,15 +274,18 @@ void Hazard_OnTakeDamagePost(int victim, int inflictor, float damage)
 		return;
 	}
 
-	g_fHazNextEscape[victim]  = now + g_fHazCooldown;
-	g_fHazEscapeEnd[victim]   = now + g_fHazMaxTime;
+	float effCooldown = (g_fHazCooldown > g_fHazMaxTime) ? g_fHazCooldown : (g_fHazMaxTime + 0.15);
+	g_fHazNextEscape[victim]   = now + effCooldown;
+	g_fHazEscapeStart[victim]  = now;
+	g_fHazEscapeEnd[victim]    = now + g_fHazMaxTime;
+	g_fHazLastMoveCmd[victim]  = now;
 	g_fHazEscapeTarget[victim] = escapePos;
-	g_bHazardEscaping[victim] = true;
+	g_bHazardEscaping[victim]  = true;
 
 	L4D2_CommandABot(victim, 0, BOT_CMD_MOVE, escapePos);
 
 	delete g_hHazEscapeTimer[victim];
-	g_hHazEscapeTimer[victim] = CreateTimer(0.2, Hazard_Timer_CheckDone, GetClientUserId(victim), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+	g_hHazEscapeTimer[victim] = CreateTimer(0.2, Hazard_Timer_CheckDone, GetClientUserId(victim), TIMER_REPEAT);
 }
 
 Action Hazard_Timer_CheckDone(Handle timer, int userid)
@@ -256,7 +296,7 @@ Action Hazard_Timer_CheckDone(Handle timer, int userid)
 		if (client > 0)
 		{
 			g_hHazEscapeTimer[client] = null;
-			g_bHazardEscaping[client] = false;
+			Hazard_ClearClient(client, false);
 		}
 		return Plugin_Stop;
 	}
@@ -266,21 +306,21 @@ Action Hazard_Timer_CheckDone(Handle timer, int userid)
 	Address curArea = L4D_GetLastKnownArea(client);
 
 	float now = GetGameTime();
-	float elapsed = now - (g_fHazEscapeEnd[client] - g_fHazMaxTime);
+	float elapsed = now - g_fHazEscapeStart[client];
 	bool arrived  = (GetVectorDistance(botPos, g_fHazEscapeTarget[client], true) <= 3136.0);
 	bool timedOut = (now >= g_fHazEscapeEnd[client]);
 
-	// Only trust Hazard_IsNavAreaDamaging() when gamedata is loaded; otherwise verify physical clearance from active fire/spit!
+	// Verify NavMesh damaging state AND physical clearance from real spread fire/spit points!
 	bool safeNow = false;
 	if (elapsed >= 0.45)
 	{
-		if (g_bHazGamedataReady)
+		if (g_bHazDamagingOffsetReady)
 		{
-			safeNow = (curArea != Address_Null && !Hazard_IsNavAreaDamaging(curArea));
+			safeNow = (curArea != Address_Null && !Hazard_IsNavAreaDamaging(curArea) && !BotAI_IsHazardNear(botPos, 15625.0, g_bHazSpit, g_bHazFire));
 		}
 		else if (elapsed >= 0.60)
 		{
-			safeNow = !SafeRevive_IsHazardNear(botPos, 19600.0); // > 140u from active fire/spit origin
+			safeNow = !BotAI_IsHazardNear(botPos, 19600.0, g_bHazSpit, g_bHazFire); // > 140u from active fire/spit spread
 		}
 	}
 
@@ -288,8 +328,15 @@ Action Hazard_Timer_CheckDone(Handle timer, int userid)
 	{
 		g_hHazEscapeTimer[client] = null;
 		g_bHazardEscaping[client] = false;
-		L4D2_CommandABot(client, 0, BOT_CMD_RESET);
+		BotAI_SafeResetBotMove(client, MOD_HAZARD);
 		return Plugin_Stop;
+	}
+
+	// Periodically re-issue BOT_CMD_MOVE in case native AI stumbled or interrupted escape!
+	if ((now - g_fHazLastMoveCmd[client]) >= 0.50)
+	{
+		g_fHazLastMoveCmd[client] = now;
+		L4D2_CommandABot(client, 0, BOT_CMD_MOVE, g_fHazEscapeTarget[client]);
 	}
 
 	return Plugin_Continue;
@@ -317,83 +364,87 @@ bool Hazard_FindSafeEscapePos(int client, int inflictor, float outPos[3])
 	float bestScore = 999999.0;
 	float bestPos[3];
 
+	const int HAZ_MAX_VISITED = 56;
+	const int HAZ_MAX_DEPTH   = 4;
+
 	if (startArea != Address_Null)
 	{
-		ArrayList queueArea  = new ArrayList();
-		ArrayList queueDepth = new ArrayList();
-		ArrayList visited    = new ArrayList();
-		ArrayList adjList    = new ArrayList();
+		if (g_hHazBfsAdjList == null) g_hHazBfsAdjList = new ArrayList();
 
-		queueArea.Push(startArea);
-		queueDepth.Push(0);
-		visited.Push(startArea);
+		Address qArea[HAZ_MAX_VISITED];
+		int     qDepth[HAZ_MAX_VISITED];
+		int     qLen = 0, head = 0;
 
-		int head = 0;
-		const int MAX_VISITED = 56;
-		const int MAX_DEPTH   = 4;
+		qArea[qLen]  = startArea;
+		qDepth[qLen] = 0;
+		qLen++;
 
-		while (head < queueArea.Length)
+		while (head < qLen)
 		{
-			Address curArea = queueArea.Get(head);
-			int depth = queueDepth.Get(head);
+			Address curArea = qArea[head];
+			int depth = qDepth[head];
 			head++;
+
+			float curCenter[3];
+			L4D_GetNavAreaCenter(curArea, curCenter);
 
 			if (depth > 0 && !L4D_NavArea_IsBlocked(curArea, TEAM_SURVIVOR, false) && !Hazard_IsNavAreaDamaging(curArea))
 			{
-				float areaPos[3];
-				L4D_GetNavAreaCenter(curArea, areaPos);
-
-				if (FloatAbs(areaPos[2] - botPos[2]) <= 96.0)
+				if (FloatAbs(curCenter[2] - botPos[2]) <= 72.0)
 				{
-					float distBot = GetVectorDistance(botPos, areaPos);
-					float distHazard = hasHazardPos ? GetVectorDistance(hazardPos, areaPos) : distBot;
+					float distBot = GetVectorDistance(botPos, curCenter);
+					float distHazard = hasHazardPos ? GetVectorDistance(hazardPos, curCenter) : distBot;
 
-					if (distBot >= 88.0 && distHazard >= 135.0 && !SafeRevive_IsHazardNear(areaPos, 16900.0))
+					if (distBot >= 88.0 && distHazard >= 135.0 && !BotAI_IsHazardNear(curCenter, 16900.0, g_bHazSpit, g_bHazFire))
 					{
 						float score = distBot - (distHazard * 0.45);
 						if (score < bestScore)
 						{
 							bestScore = score;
-							bestPos = areaPos;
-							found = true;
+							bestPos   = curCenter;
+							found     = true;
 						}
 					}
 				}
 			}
 
-			if (depth >= MAX_DEPTH || visited.Length >= MAX_VISITED) continue;
+			if (depth >= HAZ_MAX_DEPTH || qLen >= HAZ_MAX_VISITED) continue;
 
 			// Allow BFS traversal THROUGH blocked/damaging areas so a bot surrounded by fire-blocked tiles can still find the safe perimeter!
 			for (int dir = 0; dir < 4; dir++)
 			{
-				adjList.Clear();
-				L4D_NavArea_GetAdjacentAreas(curArea, dir, adjList);
+				g_hHazBfsAdjList.Clear();
+				L4D_NavArea_GetAdjacentAreas(curArea, dir, g_hHazBfsAdjList);
 
-				int count = adjList.Length;
+				int count = g_hHazBfsAdjList.Length;
 				for (int k = 0; k < count; k++)
 				{
-					Address nextArea = adjList.Get(k);
-					if (nextArea == Address_Null || visited.FindValue(nextArea) != -1) continue;
+					Address nextArea = g_hHazBfsAdjList.Get(k);
+					if (nextArea == Address_Null) continue;
+
+					bool seen = false;
+					for (int v = 0; v < qLen; v++)
+					{
+						if (qArea[v] == nextArea) { seen = true; break; }
+					}
+					if (seen) continue;
 
 					float nextCenter[3];
 					L4D_GetNavAreaCenter(nextArea, nextCenter);
-					if (FloatAbs(nextCenter[2] - botPos[2]) > 112.0) continue;
+					// Signed step-height guard: max climb +56u, max drop -64u per edge, overall <= 96u
+					float stepDz = nextCenter[2] - curCenter[2];
+					if (stepDz > 56.0 || stepDz < -64.0 || FloatAbs(nextCenter[2] - botPos[2]) > 96.0) continue;
 
-					visited.Push(nextArea);
-					queueArea.Push(nextArea);
-					queueDepth.Push(depth + 1);
+					qArea[qLen]  = nextArea;
+					qDepth[qLen] = depth + 1;
+					qLen++;
 
-					if (visited.Length >= MAX_VISITED) break;
+					if (qLen >= HAZ_MAX_VISITED) break;
 				}
 
-				if (visited.Length >= MAX_VISITED) break;
+				if (qLen >= HAZ_MAX_VISITED) break;
 			}
 		}
-
-		delete queueArea;
-		delete queueDepth;
-		delete visited;
-		delete adjList;
 	}
 
 	// Physical ray fallback if BFS failed (e.g. missing/blocked navmesh corner): pick best walkable spot away from hazard
@@ -411,8 +462,16 @@ bool Hazard_FindSafeEscapePos(int client, int inflictor, float outPos[3])
 			cand[1] = botPos[1] + Sine(rad) * 155.0;
 			cand[2] = botPos[2];
 
+			// Snap candidate onto real floor (handles stairs & ramps)
+			float flS[3], flE[3];
+			flS = cand; flS[2] += 36.0;
+			flE = cand; flE[2] -= 72.0;
+			TR_TraceRayFilter(flS, flE, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, client);
+			if (!TR_DidHit()) continue;
+			TR_GetEndPosition(cand);
+
 			if (!BotAI_HasWalkableDirectPath(client, botPos, cand)) continue;
-			if (SafeRevive_IsHazardNear(cand, 16900.0)) continue;
+			if (BotAI_IsHazardNear(cand, 16900.0, g_bHazSpit, g_bHazFire)) continue;
 
 			bestPos = cand;
 			found   = true;
