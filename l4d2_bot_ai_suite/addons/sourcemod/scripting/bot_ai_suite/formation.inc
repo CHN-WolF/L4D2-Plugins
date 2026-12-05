@@ -703,20 +703,36 @@ void Formation_Event_Pinned(Event event, const char[] name, bool dontBroadcast)
 	CreateTimer(0.05, Formation_Timer_StartPinRescue, dp, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 }
 
-bool Formation_BotHasGunForPinRescue(int bot)
+bool Formation_BotHasGunForPinRescue(int bot, float &outEffRange)
 {
+	outEffRange = 0.0;
 	int primary = GetPlayerWeaponSlot(bot, 0);
 	if (primary > MaxClients && IsValidEntity(primary))
 	{
-		int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
-		if (clip > 0 || L4D_GetReserveAmmo(bot, primary) > 0) return true;
+		char pCls[40];
+		GetEntityClassname(primary, pCls, sizeof(pCls));
+		if (strcmp(pCls, "weapon_grenade_launcher") != 0)
+		{
+			int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+			bool usable = (strcmp(pCls, "weapon_rifle_m60") == 0) ? (clip > 0) : (clip > 0 || L4D_GetReserveAmmo(bot, primary) > 0);
+			if (usable)
+			{
+				bool isShotgun = (StrContains(pCls, "shotgun", false) != -1);
+				outEffRange = isShotgun ? 420.0 : Combat_GetPinRange();
+				return true;
+			}
+		}
 	}
 	int sec = GetPlayerWeaponSlot(bot, 1);
 	if (sec > MaxClients && IsValidEntity(sec))
 	{
 		char cls[40];
 		GetEntityClassname(sec, cls, sizeof(cls));
-		if (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0) return true;
+		if (strcmp(cls, "weapon_pistol") == 0 || strcmp(cls, "weapon_pistol_magnum") == 0)
+		{
+			outEffRange = Combat_GetPinRange();
+			return true;
+		}
 	}
 	return false;
 }
@@ -808,10 +824,11 @@ Action Formation_Timer_StartPinRescue(Handle timer, DataPack dp)
 		g_fFormRescueLastCmd[bot]  = now;
 
 		GetClientEyePosition(bot, botEye);
+		float gunRange = 0.0;
 		bool inShoveReach = (newDist <= 92.0 && (zClass == ZOMBIE_SMOKER || zClass == ZOMBIE_HUNTER || zClass == ZOMBIE_JOCKEY));
-		bool hasGun       = Formation_BotHasGunForPinRescue(bot);
-		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim));
-		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim));
+		bool hasGun       = Formation_BotHasGunForPinRescue(bot, gunRange);
+		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim) && GetVectorDistance(botPos, dummyAim) <= gunRange);
+		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim) && GetVectorDistance(botPos, dummyAim) <= gunRange);
 
 		if (inShoveReach || canShootAtk || canCutTongue)
 		{
@@ -886,10 +903,11 @@ Action Formation_Timer_MonitorRescue(Handle timer)
 
 		int zClass = GetEntProp(attacker, Prop_Send, "m_zombieClass");
 		float victimDist  = GetVectorDistance(botPos, victimPos);
+		float gunRange = 0.0;
 		bool inShoveReach = (victimDist <= 92.0 && (zClass == ZOMBIE_SMOKER || zClass == ZOMBIE_HUNTER || zClass == ZOMBIE_JOCKEY));
-		bool hasGun       = Formation_BotHasGunForPinRescue(bot);
-		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim));
-		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim));
+		bool hasGun       = Formation_BotHasGunForPinRescue(bot, gunRange);
+		bool canShootAtk  = (hasGun && BotAI_GetVisibleAimPoint(bot, botEye, attacker, TGT_SI, dummyAim) && GetVectorDistance(botPos, dummyAim) <= gunRange);
+		bool canCutTongue = (!canShootAtk && hasGun && zClass == ZOMBIE_SMOKER && Combat_GetVisibleSmokerTonguePoint(bot, botEye, attacker, victim, dummyAim) && GetVectorDistance(botPos, dummyAim) <= gunRange);
 
 		if (inShoveReach || canShootAtk || canCutTongue)
 		{
@@ -2811,7 +2829,7 @@ bool Formation_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angl
 				if (diffYaw > maxStep) diffYaw = maxStep;
 				else if (diffYaw < -maxStep) diffYaw = -maxStep;
 
-				angles[0] = curAng[0] * 0.90;
+				angles[0] = BotAI_ClampFloat(BotAI_NormalizeAngle(curAng[0]) * 0.90, -89.0, 89.0);
 				angles[1] = BotAI_NormalizeAngle(curAng[1] + diffYaw);
 				angles[2] = 0.0;
 				changed = true;

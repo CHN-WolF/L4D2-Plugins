@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.8.4"
+#define SUITE_VERSION  "1.8.5"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -159,6 +159,18 @@ stock float BotAI_NormalizeAngle(float ang)
 	return ang;
 }
 
+// Safe aim-angle computation: normalizes Source Engine's [0, 360) pitch BEFORE clamping to [-89, 89],
+// preventing upward targets (e.g. pitch ~355 deg) from ever clamping to +89 deg straight into the ground!
+stock void BotAI_GetAimAngles(const float fromPos[3], const float toPos[3], float outAng[3])
+{
+	float dir[3];
+	MakeVectorFromPoints(fromPos, toPos, dir);
+	GetVectorAngles(dir, outAng);
+	outAng[0] = BotAI_ClampFloat(BotAI_NormalizeAngle(outAng[0]), -89.0, 89.0);
+	outAng[1] = BotAI_NormalizeAngle(outAng[1]);
+	outAng[2] = 0.0;
+}
+
 stock float BotAI_GetDistXY(const float a[3], const float b[3])
 {
 	float dx = a[0] - b[0];
@@ -309,9 +321,10 @@ stock bool BotAI_HasSightLOS(int bot, const float startPos[3], const float endPo
 	return !blocked;
 }
 
-// Checks chest first, then head (for enemies peeking over low cover), returning the exact visible aim point!
-stock bool BotAI_GetVisibleAimPoint(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3])
+// Checks chest first, then head (for enemies peeking over low cover), returning the exact visible aim point & whether head was used!
+stock bool BotAI_GetVisibleAimPointEx(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3], bool &outUsedHead)
 {
+	outUsedHead = false;
 	float chestPos[3];
 	if (!BotAI_GetEntityAimPoint(targetEnt, kind, chestPos))
 	{
@@ -324,29 +337,25 @@ stock bool BotAI_GetVisibleAimPoint(int bot, const float botEye[3], int targetEn
 		return true;
 	}
 
-	// Try head/eye point for targets peeking over low barricades/vehicles/windows
+	// Try head/upper point for targets peeking over low barricades/vehicles/windows or riding Jockeys
 	if (kind != TGT_ROCK)
 	{
 		float headPos[3];
-		if (targetEnt >= 1 && targetEnt <= MaxClients && IsClientInGame(targetEnt) && IsPlayerAlive(targetEnt))
+		if (BotAI_GetEntityHeadPoint(targetEnt, kind, headPos) && BotAI_HasSightLOS(bot, botEye, headPos, targetEnt))
 		{
-			GetClientEyePosition(targetEnt, headPos);
-			headPos[2] -= 3.0;
-		}
-		else
-		{
-			headPos = chestPos;
-			headPos[2] += 13.0;
-		}
-
-		if (BotAI_HasSightLOS(bot, botEye, headPos, targetEnt))
-		{
-			outAimPos = headPos;
+			outAimPos   = headPos;
+			outUsedHead = true;
 			return true;
 		}
 	}
 
 	return false;
+}
+
+stock bool BotAI_GetVisibleAimPoint(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3])
+{
+	bool dummyHead = false;
+	return BotAI_GetVisibleAimPointEx(bot, botEye, targetEnt, kind, outAimPos, dummyHead);
 }
 
 stock bool BotAI_IsTeammateChannelingVIP(int client)
@@ -530,32 +539,125 @@ stock bool BotAI_IsPinnedAttacker(int si)
 	return (BotAI_GetPinnedVictim(si) > 0);
 }
 
-stock bool BotAI_GetEntityAimPoint(int ent, int kind, float outPos[3])
+stock bool BotAI_GetEntityAimPointEx(int ent, int kind, bool head, float outPos[3])
 {
 	if (!IsValidEntity(ent)) return false;
 
 	if (ent >= 1 && ent <= MaxClients)
 	{
 		if (!IsClientInGame(ent) || !IsPlayerAlive(ent)) return false;
+		int team = GetClientTeam(ent);
+		if (team == TEAM_INFECTED && GetEntProp(ent, Prop_Send, "m_isGhost") != 0) return false;
+
 		float orig[3], eye[3];
 		GetClientAbsOrigin(ent, orig);
 		GetClientEyePosition(ent, eye);
-		outPos[0] = (orig[0] + eye[0]) * 0.5;
-		outPos[1] = (orig[1] + eye[1]) * 0.5;
-		outPos[2] = orig[2] + (eye[2] - orig[2]) * 0.68;
+
+		if (team == TEAM_INFECTED)
+		{
+			int zClass = GetEntProp(ent, Prop_Send, "m_zombieClass");
+			if (zClass == ZOMBIE_JOCKEY)
+			{
+				int jVic = GetEntPropEnt(ent, Prop_Send, "m_jockeyVictim");
+				if (jVic > 0 && jVic <= MaxClients && IsClientInGame(jVic) && IsPlayerAlive(jVic))
+				{
+					// Riding Jockey is parented to survivor feet (AbsOrigin = victim feet, EyePos = victim groin);
+					// its real hitbox sits directly atop the survivor's head (vEye.z + 8..16u)!
+					float vEye[3];
+					GetClientEyePosition(jVic, vEye);
+					outPos[0] = vEye[0];
+					outPos[1] = vEye[1];
+					outPos[2] = vEye[2] + (head ? 15.0 : 8.0);
+					return true;
+				}
+				// Free hunched Jockey on the ground
+				outPos[0] = orig[0];
+				outPos[1] = orig[1];
+				outPos[2] = orig[2] + (head ? 36.0 : 26.0);
+				return true;
+			}
+			else if (zClass == ZOMBIE_HUNTER)
+			{
+				int pVic = GetEntPropEnt(ent, Prop_Send, "m_pounceVictim");
+				if (pVic > 0 && pVic <= MaxClients && IsClientInGame(pVic) && IsPlayerAlive(pVic))
+				{
+					// Pouncing Hunter crouches atop the lying survivor
+					outPos[0] = orig[0];
+					outPos[1] = orig[1];
+					outPos[2] = orig[2] + (head ? 38.0 : 30.0);
+					return true;
+				}
+			}
+			else if (zClass == ZOMBIE_CHARGER)
+			{
+				int cVic = GetEntPropEnt(ent, Prop_Send, "m_carryVictim");
+				if (cVic > 0 && cVic <= MaxClients && IsClientInGame(cVic) && IsPlayerAlive(cVic))
+				{
+					// Carrying Charger stands tall above the survivor held at waist height
+					outPos[0] = orig[0];
+					outPos[1] = orig[1];
+					outPos[2] = orig[2] + (head ? 68.0 : 56.0);
+					return true;
+				}
+				int pmVic = GetEntPropEnt(ent, Prop_Send, "m_pummelVictim");
+				if (pmVic > 0 && pmVic <= MaxClients && IsClientInGame(pmVic) && IsPlayerAlive(pmVic))
+				{
+					outPos[0] = orig[0];
+					outPos[1] = orig[1];
+					outPos[2] = orig[2] + (head ? 60.0 : 46.0);
+					return true;
+				}
+				outPos[0] = orig[0];
+				outPos[1] = orig[1];
+				outPos[2] = orig[2] + (head ? 64.0 : 48.0);
+				return true;
+			}
+			else if (zClass == ZOMBIE_TANK)
+			{
+				outPos[0] = orig[0];
+				outPos[1] = orig[1];
+				outPos[2] = orig[2] + (head ? 72.0 : 56.0);
+				return true;
+			}
+		}
+
+		float eyeH = eye[2] - orig[2];
+		if (head)
+		{
+			float hOff = eyeH - 3.0;
+			if (hOff < 28.0) hOff = 28.0;
+			outPos[0] = eye[0];
+			outPos[1] = eye[1];
+			outPos[2] = orig[2] + hOff;
+		}
+		else
+		{
+			float cOff = eyeH * 0.68;
+			if (cOff < 24.0) cOff = 24.0;
+			outPos[0] = (orig[0] + eye[0]) * 0.5;
+			outPos[1] = (orig[1] + eye[1]) * 0.5;
+			outPos[2] = orig[2] + cOff;
+		}
+		if (outPos[2] < orig[2] + 20.0) outPos[2] = orig[2] + 20.0;
 		return true;
 	}
 
 	if (!HasEntProp(ent, Prop_Send, "m_vecOrigin")) return false;
+	if (kind != TGT_ROCK)
+	{
+		if (HasEntProp(ent, Prop_Data, "m_lifeState") && GetEntProp(ent, Prop_Data, "m_lifeState") != 0) return false;
+		if (HasEntProp(ent, Prop_Data, "m_iHealth") && GetEntProp(ent, Prop_Data, "m_iHealth") <= 0) return false;
+	}
+
 	GetEntPropVector(ent, Prop_Send, "m_vecOrigin", outPos);
 
 	if (kind == TGT_COMMON || kind == TGT_CLOSE_CI || kind == TGT_COVER_CI || kind == TGT_RIOT_FLANK)
 	{
-		outPos[2] += 44.0;
+		outPos[2] += head ? 57.0 : 44.0;
 	}
 	else if (kind == TGT_WITCH)
 	{
-		outPos[2] += 42.0;
+		outPos[2] += head ? 54.0 : 42.0;
 	}
 	else if (kind == TGT_ROCK && HasEntProp(ent, Prop_Data, "m_vecVelocity"))
 	{
@@ -566,6 +668,16 @@ stock bool BotAI_GetEntityAimPoint(int ent, int kind, float outPos[3])
 		outPos[2] += rockVel[2] * 0.045;
 	}
 	return true;
+}
+
+stock bool BotAI_GetEntityAimPoint(int ent, int kind, float outPos[3])
+{
+	return BotAI_GetEntityAimPointEx(ent, kind, false, outPos);
+}
+
+stock bool BotAI_GetEntityHeadPoint(int ent, int kind, float outPos[3])
+{
+	return BotAI_GetEntityAimPointEx(ent, kind, true, outPos);
 }
 
 stock bool BotAI_IsRiotInfected(int ent)

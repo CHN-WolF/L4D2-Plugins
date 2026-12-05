@@ -295,9 +295,8 @@ bool Horde_ComputeSafeThrowAngles(int bot, const float botEye[3], const float ta
 	float dXY = BotAI_GetDistXY(botEye, aimEnd);
 	if (dXY < 160.0 || dXY > 940.0) return false;
 
-	float dir[3], baseAng[3];
-	MakeVectorFromPoints(botEye, aimEnd, dir);
-	GetVectorAngles(dir, baseAng);
+	float baseAng[3];
+	BotAI_GetAimAngles(botEye, aimEnd, baseAng);
 
 	// Try elevated arc first, then flat doorway throw if indoors under low ceiling/doorframe
 	float lifts[2];
@@ -1639,7 +1638,7 @@ bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float 
 		else if (diffYaw < -maxStep) diffYaw = -maxStep;
 
 		float newAng[3];
-		newAng[0] = curAng[0] * 0.85;
+		newAng[0] = BotAI_ClampFloat(BotAI_NormalizeAngle(curAng[0]) * 0.85, -89.0, 89.0);
 		newAng[1] = BotAI_NormalizeAngle(curAng[1] + diffYaw);
 		newAng[2] = 0.0;
 

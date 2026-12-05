@@ -42,7 +42,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.8.4` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.8.5` (10-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
@@ -83,8 +83,8 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_keep_primary` | `"1"` | Prevent bots from switching to pistols while primary ammo remains (allows melee/supplies) |
 | `l4d2_bot_ai_m60_no_drop` | `"1"` | Keep bot M60 when 150 rounds run empty, auto-switch to secondary, and refill back to 150 at ammo piles (compatible with `l4d2_M60_nodrop_ammopile_patch`) |
 | `l4d2_bot_ai_combat_charger_dodge` | `"1"` | Actively sidestep to a safe side when a Charger begins charging toward the bot |
-| `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance with shoot-retreat, emergency forward sprint, and NavMesh BFS corner escape |
-| `l4d2_bot_ai_combat_tank_safe_dist` | `"600.0"` | Minimum safe distance maintained from Tanks (auto-sprints forward at close range to avoid punches) |
+| `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance with continuous shoot-while-retreating, NavMesh BFS corner escape, and brief point-blank punch-dodge bursts |
+| `l4d2_bot_ai_combat_tank_safe_dist` | `"600.0"` | Minimum safe distance maintained from Tanks (continuously shoots while retreating, using brief forward bursts only under `<195u` imminent punch danger) |
 
 ##### 1.2 Escort Formation, Fireline Avoidance, Elevation & SI Marking (`formation.inc` / core, 20 ConVars)
 

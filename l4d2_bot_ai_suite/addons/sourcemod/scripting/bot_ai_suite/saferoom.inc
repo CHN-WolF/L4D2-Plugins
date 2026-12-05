@@ -790,10 +790,8 @@ bool Saferoom_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angle
 	}
 
 	// Smoothly look at the door before closing it
-	float dir[3], lookAng[3];
-	MakeVectorFromPoints(botEye, g_fDoorLookPos[client], dir);
-	GetVectorAngles(dir, lookAng);
-	lookAng[2] = 0.0;
+	float lookAng[3];
+	BotAI_GetAimAngles(botEye, g_fDoorLookPos[client], lookAng);
 
 	angles[0] = lookAng[0];
 	angles[1] = lookAng[1];

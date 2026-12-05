@@ -597,10 +597,9 @@ bool Trigger_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles
 		return false;
 	}
 
-	float eyePos[3], dir[3], lookAng[3];
+	float eyePos[3], lookAng[3];
 	GetClientEyePosition(client, eyePos);
-	MakeVectorFromPoints(eyePos, g_fTrigTargetPos[client], dir);
-	GetVectorAngles(dir, lookAng);
+	BotAI_GetAimAngles(eyePos, g_fTrigTargetPos[client], lookAng);
 
 	angles[0] = lookAng[0];
 	angles[1] = lookAng[1];

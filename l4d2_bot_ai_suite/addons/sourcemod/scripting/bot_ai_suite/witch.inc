@@ -699,11 +699,8 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 	// Always keep flashlight off during approach!
 	Witch_TurnOffFlashlight(client);
 
-	float dir[3], desiredAng[3];
-	MakeVectorFromPoints(botEye, wAim, dir);
-	GetVectorAngles(dir, desiredAng);
-	desiredAng[0] = BotAI_ClampFloat(desiredAng[0], -89.0, 89.0);
-	desiredAng[2] = 0.0;
+	float desiredAng[3];
+	BotAI_GetAimAngles(botEye, wAim, desiredAng);
 
 	// Fast, locked tracking onto Witch's center-mass
 	angles[0] = desiredAng[0];

@@ -64,6 +64,7 @@ float g_fCbtTankSafeDist = 600.0;
 
 int   g_iCbtTargetRef[MAXPLAYERS + 1];
 float g_fCbtTargetAimPos[MAXPLAYERS + 1][3];
+bool  g_bCbtAimHead[MAXPLAYERS + 1];
 float g_fCbtAcquireTime[MAXPLAYERS + 1];
 float g_fCbtNextLiveLos[MAXPLAYERS + 1];
 bool  g_bCbtTargetUrgent[MAXPLAYERS + 1];
@@ -85,6 +86,8 @@ float g_fCbtNextKiteUpdate[MAXPLAYERS + 1];
 float g_fCbtKiteMoveDir[MAXPLAYERS + 1][2];
 bool  g_bCbtKiteActive[MAXPLAYERS + 1];
 bool  g_bCbtTankSprint[MAXPLAYERS + 1];
+float g_fCbtTankSprintUntil[MAXPLAYERS + 1];
+float g_fCbtTankSprintCD[MAXPLAYERS + 1];
 float g_fCbtTankNavUntil[MAXPLAYERS + 1];
 float g_fCbtTankLastPos[MAXPLAYERS + 1][3];
 float g_fCbtTankProgressTime[MAXPLAYERS + 1];
@@ -176,6 +179,11 @@ bool Combat_IsUnlimitedAmmoEnabled()
 	return g_bCbtUnlimitedAmmo;
 }
 
+float Combat_GetPinRange()
+{
+	return g_fCbtPinRange;
+}
+
 void Combat_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	Combat_RefreshCvars();
@@ -238,6 +246,7 @@ void Combat_ClearBot(int bot)
 	if (bot <= 0 || bot > MaxClients) return;
 	g_iCbtTargetRef[bot]       = INVALID_ENT_REFERENCE;
 	g_iCombatTargetKind[bot]   = TGT_NONE;
+	g_bCbtAimHead[bot]         = false;
 	g_fCbtAcquireTime[bot]     = 0.0;
 	g_fCbtNextLiveLos[bot]     = 0.0;
 	g_bCbtTargetUrgent[bot]    = false;
@@ -263,6 +272,8 @@ void Combat_ClearBot(int bot)
 	g_fCbtKiteMoveDir[bot][0]   = 0.0;
 	g_fCbtKiteMoveDir[bot][1]   = 0.0;
 	g_bCbtTankSprint[bot]       = false;
+	g_fCbtTankSprintUntil[bot]  = 0.0;
+	g_fCbtTankSprintCD[bot]     = 0.0;
 	g_fCbtTankNavUntil[bot]     = 0.0;
 	g_fCbtTankProgressTime[bot] = 0.0;
 	g_fCbtTankJumpCD[bot]       = 0.0;
@@ -541,7 +552,7 @@ bool Combat_IsCapableBot(int bot)
 	return true;
 }
 
-bool Combat_IsTeammateBlockingFireRay(int bot, const float eyePos[3], const float aimAngles[3], float dist, int targetEnt)
+bool Combat_IsTeammateBlockingFireRay(int bot, const float eyePos[3], const float aimAngles[3], float dist, int targetEnt, int ignoreSurvivor = 0)
 {
 	float fwd[3], endPos[3];
 	GetAngleVectors(aimAngles, fwd, NULL_VECTOR, NULL_VECTOR);
@@ -554,7 +565,8 @@ bool Combat_IsTeammateBlockingFireRay(int bot, const float eyePos[3], const floa
 	if (TR_DidHit(tr))
 	{
 		int hit = TR_GetEntityIndex(tr);
-		if (hit != targetEnt && hit > 0 && hit <= MaxClients && IsClientInGame(hit) && GetClientTeam(hit) == TEAM_SURVIVOR)
+		if (hit != targetEnt && (ignoreSurvivor <= 0 || hit != ignoreSurvivor)
+			&& hit > 0 && hit <= MaxClients && IsClientInGame(hit) && GetClientTeam(hit) == TEAM_SURVIVOR)
 		{
 			blocked = true;
 		}
@@ -563,8 +575,8 @@ bool Combat_IsTeammateBlockingFireRay(int bot, const float eyePos[3], const floa
 	return blocked;
 }
 
-// Helper: switch a melee/chainsaw-holding bot to a loaded firearm (primary gun first, else pistol/magnum)
-void Combat_SwitchBotToGun(int client)
+// Helper: switch a melee/chainsaw (or explosive GL during pin rescue) bot to a safe loaded firearm
+void Combat_SwitchBotToGun(int client, bool avoidExplosive = false)
 {
 	if (!BotAI_IsAliveBot(client) || L4D_IsPlayerIncapacitated(client)) return;
 	float now = GetGameTime();
@@ -575,13 +587,16 @@ void Combat_SwitchBotToGun(int client)
 	{
 		char pCls[40];
 		GetEntityClassname(primary, pCls, sizeof(pCls));
-		int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
-		bool usable = (strcmp(pCls, "weapon_rifle_m60") == 0) ? (clip > 0) : (clip > 0 || L4D_GetReserveAmmo(client, primary) > 0);
-		if (usable)
+		if (!avoidExplosive || strcmp(pCls, "weapon_grenade_launcher") != 0)
 		{
-			g_fCbtGunSwapCD[client] = now + 0.40;
-			FakeClientCommand(client, "use %s", pCls);
-			return;
+			int clip = HasEntProp(primary, Prop_Send, "m_iClip1") ? GetEntProp(primary, Prop_Send, "m_iClip1") : 0;
+			bool usable = (strcmp(pCls, "weapon_rifle_m60") == 0) ? (clip > 0) : (clip > 0 || L4D_GetReserveAmmo(client, primary) > 0);
+			if (usable)
+			{
+				g_fCbtGunSwapCD[client] = now + 0.40;
+				FakeClientCommand(client, "use %s", pCls);
+				return;
+			}
 		}
 	}
 
@@ -636,21 +651,23 @@ bool Combat_GetVisibleSmokerTonguePoint(int bot, const float botEye[3], int smok
 			}
 		}
 
-		// If the tongue is bent around a corner/railing, trace the actual visible segment from victim to nearest bend point!
+		// If the tongue is bent around a corner/railing, trace the actual visible segment from victim to nearest valid bend point!
 		if (HasEntProp(ability, Prop_Send, "m_bendPointCount") && HasEntProp(ability, Prop_Send, "m_bendPositions"))
 		{
 			int bendCnt = GetEntProp(ability, Prop_Send, "m_bendPointCount");
 			if (bendCnt > 0)
 			{
 				if (bendCnt > 4) bendCnt = 4;
+				float maxBendD = GetVectorDistance(tipPos, anchorPos) + 120.0;
 				float bestBend[3], bestD = 999999.0;
 				bool foundBend = false;
 				for (int b = 0; b < bendCnt; b++)
 				{
 					float bp[3];
 					GetEntPropVector(ability, Prop_Send, "m_bendPositions", bp, b);
+					if (bp[0] == 0.0 && bp[1] == 0.0 && bp[2] == 0.0) continue;
 					float d = GetVectorDistance(tipPos, bp);
-					if (d >= 26.0 && d < bestD)
+					if (d >= 26.0 && d <= maxBendD && d < bestD)
 					{
 						bestD     = d;
 						bestBend  = bp;
@@ -687,6 +704,7 @@ bool Combat_GetVisibleSmokerTonguePoint(int bot, const float botEye[3], int smok
 		cand[0] = tipPos[0] + dx * off;
 		cand[1] = tipPos[1] + dy * off;
 		cand[2] = tipPos[2] + dz * off;
+		if (cand[2] < vPos[2] + 18.0) continue;
 
 		if (!BotAI_HasSightLOS(bot, botEye, cand, victim)) continue;
 
@@ -1116,10 +1134,10 @@ Action Combat_Timer_SelectTargets(Handle timer)
 					}
 				}
 
-				// Case 1B: Outside shove reach (> 92u or Charger) -> switch from melee to firearm immediately and shoot attacker or Smoker tongue!
-				if (isMelee && victimDist > 92.0)
+				// Case 1B: Outside shove reach (> 92u or Charger) -> switch from melee/GL to a safe firearm immediately and shoot attacker or Smoker tongue!
+				if ((isMelee || isExplosive) && victimDist > 92.0)
 				{
-					Combat_SwitchBotToGun(bot);
+					Combat_SwitchBotToGun(bot, isExplosive);
 				}
 
 				if (approxDist <= g_fCbtPinRange && (!isMelee || approxDist <= 150.0)
@@ -1238,7 +1256,8 @@ Action Combat_Timer_SelectTargets(Handle timer)
 			else if (zClass == ZOMBIE_TANK)
 			{
 				kind  = TGT_TANK;
-				score = 4200.0 - dist;
+				score = (dist <= 650.0) ? (5400.0 - dist) : (4600.0 - dist);
+				isUrg = (dist <= 450.0);
 			}
 			else
 			{
@@ -1865,7 +1884,7 @@ void Combat_UpdateTankKite(int client, float now, const float botPos[3], bool is
 
 	float tankApproachSpeed = nearTankVel[0] * awayX + nearTankVel[1] * awayY;
 	bool mustRetreat = (nearDist < effSafeDist);
-	bool preKite     = (nearDist < (effSafeDist + 220.0) && tankApproachSpeed > 55.0);
+	bool preKite     = (nearDist < (effSafeDist + 160.0) && tankApproachSpeed > 65.0);
 
 	if (!mustRetreat && !preKite)
 	{
@@ -1875,17 +1894,23 @@ void Combat_UpdateTankKite(int client, float now, const float botPos[3], bool is
 		return;
 	}
 
-	// Emergency 2-tier sprint hysteresis:
-	// In L4D2, backpedaling (~185 u/s) is SLOWER than a Tank (210 u/s), while forward sprint (220 u/s) OUTRUNS a Tank!
-	// Inside danger range (< 320u, or < 380u while Tank rushes us, or < 430u at yellow/red HP), turn and SPRINT FORWARD!
-	float sprintExitDist = (effHp < 40) ? 465.0 : 385.0;
-	if (nearDist < 320.0 || (nearDist < 380.0 && tankApproachSpeed > 110.0) || (effHp < 40 && nearDist < 430.0))
+	// True Shoot-While-Kiting + Micro Punch-Avoidance Burst:
+	// From 195u..effSafeDist, bots ALWAYS keep aiming & firing at the Tank while back-strafing / diagonal-kiting away!
+	// Only when the Tank enters imminent punch reach (< 195u, or < 235u charging fast) do we trigger a brief
+	// <= 0.95s forward sprint burst (followed by a 0.75s shoot-back window unless Tank is literally < 130u mid-punch)!
+	if (g_bCbtTankSprint[client])
 	{
-		g_bCbtTankSprint[client] = true;
+		bool burstExpired = (now >= g_fCbtTankSprintUntil[client] && nearDist >= 130.0);
+		if (burstExpired || nearDist >= 255.0 || (tankApproachSpeed < 30.0 && nearDist >= 195.0))
+		{
+			g_bCbtTankSprint[client]   = false;
+			g_fCbtTankSprintCD[client] = now + 0.75;
+		}
 	}
-	else if (nearDist >= sprintExitDist || (tankApproachSpeed < 20.0 && nearDist >= 335.0))
+	else if (nearDist < 130.0 || (now >= g_fCbtTankSprintCD[client] && (nearDist < 195.0 || (nearDist < 235.0 && tankApproachSpeed > 130.0))))
 	{
-		g_bCbtTankSprint[client] = false;
+		g_bCbtTankSprint[client]      = true;
+		g_fCbtTankSprintUntil[client] = now + 0.95;
 	}
 
 	// Track whether our local vector steering is making real distance (detect corner traps quickly!)
@@ -1955,6 +1980,13 @@ void Combat_UpdateTankKite(int client, float now, const float botPos[3], bool is
 		// Slight bias to keep circling consistently around pillars/cars on chosen side
 		if (kOffsets[k] > 0.0) score += 65.0;
 
+		// While shooting-and-retreating (195~520u), prefer open diagonal strafe angles (+/-25..55 deg)
+		// to keep higher lateral speed with less backpedal slowdown while pouring continuous fire into the Tank!
+		if (!g_bCbtTankSprint[client] && nearDist >= 195.0 && nearDist <= 520.0 && FloatAbs(kOffsets[k]) >= 22.0 && FloatAbs(kOffsets[k]) <= 55.0)
+		{
+			score += 85.0;
+		}
+
 		// When Tank is lunging right in our face (< 195u), bias slightly lateral (+/-50 deg) to juke the punch hitbox!
 		if (nearDist < 195.0 && FloatAbs(kOffsets[k]) >= 40.0 && FloatAbs(kOffsets[k]) <= 80.0)
 		{
@@ -1992,14 +2024,14 @@ void Combat_UpdateTankKite(int client, float now, const float botPos[3], bool is
 		}
 	}
 
-	// If backed into a dead-end wall/corner (poor clearDist OR stalled for 0.50s), switch to multi-hop NavMesh BFS escape!
-	bool stalledInCorner = ((now - g_fCbtTankProgressTime[client]) >= 0.50);
-	if ((bestScore <= -99999.0 || bestClearDist < 115.0 || stalledInCorner) && now >= g_fCbtTankNavUntil[client])
+	// If backed into a dead-end wall/corner (poor clearDist OR stalled for 0.70s), switch to multi-hop NavMesh BFS escape!
+	bool stalledInCorner = ((now - g_fCbtTankProgressTime[client]) >= 0.70);
+	if ((bestScore <= -99999.0 || bestClearDist < 105.0 || stalledInCorner) && now >= g_fCbtTankNavUntil[client])
 	{
 		float navGoal[3];
 		if (Combat_FindTankNavRetreatGoal(botPos, nearTankPos, navGoal))
 		{
-			g_fCbtTankNavUntil[client]     = now + 1.25;
+			g_fCbtTankNavUntil[client]     = now + 1.15;
 			g_fCbtTankProgressTime[client] = now;
 			g_bCbtKiteActive[client]       = true;
 			L4D2_CommandABot(client, 0, BOT_CMD_MOVE, navGoal);
@@ -2054,7 +2086,7 @@ bool Combat_ApplyTankKiteMove(int client, float now, int &buttons, float vel[3],
 
 		vel[0] = 250.0;
 		vel[1] = 0.0;
-		buttons &= ~(IN_ATTACK | IN_RELOAD);
+		buttons &= ~IN_ATTACK;
 
 		// Shove away any point-blank common blocking our Tank escape sprint!
 		if ((now - g_fBotNearestCommonTime[client]) <= 0.25 && g_fBotNearestCommonDistSqr[client] <= 4900.0 && now >= g_fCbtNextShove[client])
@@ -2163,11 +2195,33 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	}
 
 	int targetEnt = EntRefToEntIndex(g_iCbtTargetRef[client]);
-	if (targetEnt == INVALID_ENT_REFERENCE || !IsValidEntity(targetEnt)
-		|| (targetEnt > MaxClients && HasEntProp(targetEnt, Prop_Data, "m_lifeState") && GetEntProp(targetEnt, Prop_Data, "m_lifeState") != 0))
+	bool targetDead = (targetEnt == INVALID_ENT_REFERENCE || !IsValidEntity(targetEnt));
+	if (!targetDead)
+	{
+		if (targetEnt <= MaxClients)
+		{
+			if (!IsClientInGame(targetEnt) || !IsPlayerAlive(targetEnt)
+				|| (GetClientTeam(targetEnt) == TEAM_INFECTED && GetEntProp(targetEnt, Prop_Send, "m_isGhost") != 0))
+			{
+				targetDead = true;
+			}
+		}
+		else if (g_iCombatTargetKind[client] != TGT_ROCK)
+		{
+			if ((HasEntProp(targetEnt, Prop_Data, "m_lifeState") && GetEntProp(targetEnt, Prop_Data, "m_lifeState") != 0)
+				|| (HasEntProp(targetEnt, Prop_Data, "m_iHealth") && GetEntProp(targetEnt, Prop_Data, "m_iHealth") <= 0))
+			{
+				targetDead = true;
+			}
+		}
+	}
+	if (targetDead)
 	{
 		g_iCombatTargetKind[client] = TGT_NONE;
+		g_iCbtTargetRef[client]     = INVALID_ENT_REFERENCE;
+		g_bCbtAimHead[client]       = false;
 		g_bCbtSmoothInit[client]    = false;
+		buttons &= ~IN_ATTACK;
 		bool moved = Combat_ApplyCombatMobility(client, now, buttons, vel, angles);
 		return (reloadChanged || moved);
 	}
@@ -2178,6 +2232,9 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	if (now < g_fCbtAcquireTime[client])
 	{
 		GetClientEyeAngles(client, g_fCbtSmoothAng[client]);
+		g_fCbtSmoothAng[client][0] = BotAI_ClampFloat(BotAI_NormalizeAngle(g_fCbtSmoothAng[client][0]), -89.0, 89.0);
+		g_fCbtSmoothAng[client][1] = BotAI_NormalizeAngle(g_fCbtSmoothAng[client][1]);
+		g_fCbtSmoothAng[client][2] = 0.0;
 		g_bCbtSmoothInit[client] = true;
 		bool moved = Combat_ApplyCombatMobility(client, now, buttons, vel, angles);
 		return (reloadChanged || moved);
@@ -2231,10 +2288,11 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	else if (now >= g_fCbtNextLiveLos[client])
 	{
 		g_fCbtNextLiveLos[client] = now + 0.04;
-		if (!BotAI_GetVisibleAimPoint(client, botEye, targetEnt, tgtKind, aimPos))
+		if (!BotAI_GetVisibleAimPointEx(client, botEye, targetEnt, tgtKind, aimPos, g_bCbtAimHead[client]))
 		{
 			g_iCombatTargetKind[client] = TGT_NONE;
 			g_iCbtTargetRef[client]     = INVALID_ENT_REFERENCE;
+			g_bCbtAimHead[client]       = false;
 			g_bCbtSmoothInit[client]    = false;
 			buttons &= ~IN_ATTACK;
 			Combat_ApplyCombatMobility(client, now, buttons, vel, angles);
@@ -2244,9 +2302,13 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	}
 	else
 	{
-		if (!BotAI_GetEntityAimPoint(targetEnt, tgtKind, aimPos))
+		bool okAim = g_bCbtAimHead[client]
+			? BotAI_GetEntityHeadPoint(targetEnt, tgtKind, aimPos)
+			: BotAI_GetEntityAimPoint(targetEnt, tgtKind, aimPos);
+		if (!okAim)
 		{
 			g_iCombatTargetKind[client] = TGT_NONE;
+			g_bCbtAimHead[client]       = false;
 			bool moved = Combat_ApplyCombatMobility(client, now, buttons, vel, angles);
 			return (reloadChanged || moved);
 		}
@@ -2254,20 +2316,21 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 
 	float dist = GetVectorDistance(botPos, aimPos);
 
-	float dir[3], desiredAng[3];
-	MakeVectorFromPoints(botEye, aimPos, dir);
-	GetVectorAngles(dir, desiredAng);
+	float desiredAng[3];
+	BotAI_GetAimAngles(botEye, aimPos, desiredAng);
 
-	if (g_fCbtAimSway > 0.0 && tgtKind != TGT_ROCK && tgtKind != TGT_SMOKER_TONGUE && tgtKind != TGT_SHOVE_VICTIM)
+	if (g_fCbtAimSway > 0.0 && tgtKind != TGT_ROCK && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE && tgtKind != TGT_SHOVE_VICTIM)
 	{
-		desiredAng[0] += Cosine(now * 2.9 + float(client) * 1.3) * (g_fCbtAimSway * 0.7);
-		desiredAng[1]  = BotAI_NormalizeAngle(desiredAng[1] + Sine(now * 3.4 + float(client) * 1.9) * g_fCbtAimSway);
+		desiredAng[0] = BotAI_ClampFloat(desiredAng[0] + Cosine(now * 2.9 + float(client) * 1.3) * (g_fCbtAimSway * 0.7), -89.0, 89.0);
+		desiredAng[1] = BotAI_NormalizeAngle(desiredAng[1] + Sine(now * 3.4 + float(client) * 1.9) * g_fCbtAimSway);
 	}
-	desiredAng[0] = BotAI_ClampFloat(desiredAng[0], -89.0, 89.0);
 
 	if (!g_bCbtSmoothInit[client])
 	{
 		GetClientEyeAngles(client, g_fCbtSmoothAng[client]);
+		g_fCbtSmoothAng[client][0] = BotAI_ClampFloat(BotAI_NormalizeAngle(g_fCbtSmoothAng[client][0]), -89.0, 89.0);
+		g_fCbtSmoothAng[client][1] = BotAI_NormalizeAngle(g_fCbtSmoothAng[client][1]);
+		g_fCbtSmoothAng[client][2] = 0.0;
 		g_bCbtSmoothInit[client] = true;
 	}
 
@@ -2295,8 +2358,26 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 		g_fCbtSmoothAng[client][2] = 0.0;
 	}
 
+	// Preserve engine BOT_CMD_MOVE world travel direction when rotating yaw to shoot sideways/backwards
+	// (enables true shoot-while-retreating during Tank NavMesh escape, post-trigger rear-guard & shotgun pin advance!)
+	float origYaw = angles[1];
+	float newYaw  = g_fCbtSmoothAng[client][1];
+	if ((vel[0] * vel[0] + vel[1] * vel[1]) > 1.0 && FloatAbs(BotAI_NormalizeAngle(newYaw - origYaw)) > 2.0)
+	{
+		float oAng[3], nAng[3], oFwd[3], oRight[3], nFwd[3], nRight[3];
+		oAng[0] = 0.0; oAng[1] = origYaw; oAng[2] = 0.0;
+		nAng[0] = 0.0; nAng[1] = newYaw;  nAng[2] = 0.0;
+		GetAngleVectors(oAng, oFwd, oRight, NULL_VECTOR);
+		GetAngleVectors(nAng, nFwd, nRight, NULL_VECTOR);
+
+		float wX = oFwd[0] * vel[0] + oRight[0] * vel[1];
+		float wY = oFwd[1] * vel[0] + oRight[1] * vel[1];
+		vel[0] = wX * nFwd[0]   + wY * nFwd[1];
+		vel[1] = wX * nRight[0] + wY * nRight[1];
+	}
+
 	angles[0] = g_fCbtSmoothAng[client][0];
-	angles[1] = g_fCbtSmoothAng[client][1];
+	angles[1] = newYaw;
 	angles[2] = 0.0;
 	TeleportEntity(client, NULL_VECTOR, g_fCbtSmoothAng[client], NULL_VECTOR);
 
@@ -2531,7 +2612,24 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	{
 		bool calmWitchInLine = (!isMelee && tgtKind != TGT_WITCH && tgtKind != TGT_PIN_SI && tgtKind != TGT_SMOKER_TONGUE && Witch_WouldShotDisturbCalm(botEye, aimPos, 60.0));
 		int rayTarget = (tgtKind == TGT_SMOKER_TONGUE) ? 0 : targetEnt;
-		if (!calmWitchInLine && (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, g_fCbtSmoothAng[client], dist, rayTarget)))
+		int ignoreSurv = 0;
+		if (tgtKind == TGT_PIN_SI)
+		{
+			int pinVic = BotAI_GetPinnedVictim(targetEnt);
+			if (pinVic > 0)
+			{
+				float siO[3], vicO[3];
+				GetClientAbsOrigin(targetEnt, siO);
+				GetClientAbsOrigin(pinVic, vicO);
+				// Riding Jockey / pouncing Hunter / carrying-pummeling Charger / point-blank choking Smoker physically overlap victim's bbox:
+				// don't let victim's overlapping bounding box silence rescue gunfire while aiming at the SI hitbox above!
+				if (GetVectorDistance(siO, vicO) <= 72.0)
+				{
+					ignoreSurv = pinVic;
+				}
+			}
+		}
+		if (!calmWitchInLine && (isMelee || !Combat_IsTeammateBlockingFireRay(client, botEye, g_fCbtSmoothAng[client], dist, rayTarget, ignoreSurv)))
 		{
 			if (isFullAuto)
 			{
@@ -2552,10 +2650,11 @@ bool Combat_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[
 	}
 	else buttons &= ~IN_ATTACK;
 
-	// Movement priority: 1) Charger Dodge -> 2) Tank Kite -> 3) Steady gun-first pin rescue stance (stop native AI chasing victim to shove!)
+	// Movement priority: 1) Charger Dodge -> 2) Tank Kite -> 3) Steady gun-first pin rescue stance (only when actively firing in effective range!)
 	if (!Combat_ApplyCombatMobility(client, now, buttons, vel, angles))
 	{
-		if (!isMelee && (tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE) && !g_bHazardEscaping[client] && angError <= 32.0)
+		if (!isMelee && weaponReady && (tgtKind == TGT_PIN_SI || tgtKind == TGT_SMOKER_TONGUE)
+			&& !g_bHazardEscaping[client] && angError <= 28.0 && !(isShotgun && dist > 420.0))
 		{
 			int vic = BotAI_GetPinnedVictim(targetEnt);
 			if (vic > 0)
