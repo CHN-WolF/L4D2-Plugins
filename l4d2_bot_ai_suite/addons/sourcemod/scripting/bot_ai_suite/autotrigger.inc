@@ -251,6 +251,7 @@ bool Trigger_IsEligibleBot(int client)
 	if (GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 	if (GetEntPropEnt(client, Prop_Send, "m_reviveTarget") > 0 || (!g_bTriggerPressingUse[client] && GetEntProp(client, Prop_Send, "m_iCurrentUseAction") != 0)) return false;
 	if (g_bHazardEscaping[client] || g_bFormationRescuing[client] || g_bWitchCrowning[client] || g_bDoorClosingBot[client]
+		|| g_bBotHealChanneled[client] || g_bBotJumping[client]
 		|| g_bReviveGoing[client] || g_bEndZoneEntering[client] || g_bLadderWaiting[client] || g_bLadderClearing[client] || g_bHordeThrowing[client])
 	{
 		return false;
@@ -378,7 +379,7 @@ int Trigger_Classify(int ent, bool allowFinale, bool ignoreCooldown, float entPo
 	{
 		if (!allowFinale) return TRIG_KIND_NONE;
 		if (HasEntProp(ent, Prop_Data, "m_bDisabled") && GetEntProp(ent, Prop_Data, "m_bDisabled") != 0) return TRIG_KIND_NONE;
-		if (!ignoreCooldown && (L4D_IsFinaleEscapeInProgress() || view_as<int>(L4D2_GetCurrentFinaleStage()) != 0)) return TRIG_KIND_NONE;
+		if (!ignoreCooldown && (g_bFinaleActive || L4D_IsFinaleEscapeInProgress() || view_as<int>(L4D2_GetCurrentFinaleStage()) != FINALE_NONE)) return TRIG_KIND_NONE;
 		kind = TRIG_KIND_FINALE;
 	}
 	else return TRIG_KIND_NONE;
@@ -588,8 +589,9 @@ Action Trigger_Timer_Monitor(Handle timer)
 			else if (kind == TRIG_KIND_FINALE)
 			{
 				bool alreadyTriggered = ((HasEntProp(ent, Prop_Data, "m_bDisabled") && GetEntProp(ent, Prop_Data, "m_bDisabled") != 0)
+					|| g_bFinaleActive
 					|| L4D_IsFinaleEscapeInProgress()
-					|| view_as<int>(L4D2_GetCurrentFinaleStage()) != 0);
+					|| view_as<int>(L4D2_GetCurrentFinaleStage()) != FINALE_NONE);
 				if (alreadyTriggered)
 				{
 					Trigger_Finish(bot, ent, kind, true);

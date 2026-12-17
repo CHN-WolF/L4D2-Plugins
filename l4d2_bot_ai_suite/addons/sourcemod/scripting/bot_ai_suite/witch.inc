@@ -485,39 +485,6 @@ bool Witch_WouldBlastDisturbCalm(const float centerPos[3], float radius = 260.0)
 	return false;
 }
 
-// Used by formation.inc: never place a bot's formation slot within 230u of an un-startled Witch!
-void Witch_PushSlotAwayFromCalm(int leader, float slotPos[3])
-{
-	if (!g_bWitchStealthEnable || g_iCalmWitchCount <= 0) return;
-
-	for (int w = 0; w < g_iCalmWitchCount; w++)
-	{
-		if (FloatAbs(slotPos[2] - g_fCalmWitchPos[w][2]) > 96.0) continue;
-
-		float dx = slotPos[0] - g_fCalmWitchPos[w][0];
-		float dy = slotPos[1] - g_fCalmWitchPos[w][1];
-		float dXY = SquareRoot(dx * dx + dy * dy);
-		if (dXY >= 230.0) continue;
-
-		float baseYaw = (dXY > 4.0) ? RadToDeg(ArcTangent2(dy, dx)) : 0.0;
-		static const float offsets[7] = { 0.0, 35.0, -35.0, 70.0, -70.0, 110.0, -110.0 };
-		for (int a = 0; a < 7; a++)
-		{
-			float rad = DegToRad(BotAI_NormalizeAngle(baseYaw + offsets[a]));
-			float cand[3];
-			cand[0] = g_fCalmWitchPos[w][0] + Cosine(rad) * 245.0;
-			cand[1] = g_fCalmWitchPos[w][1] + Sine(rad) * 245.0;
-			cand[2] = slotPos[2];
-			if (BotAI_HasWalkableDirectPath(leader, slotPos, cand))
-			{
-				slotPos[0] = cand[0];
-				slotPos[1] = cand[1];
-				return;
-			}
-		}
-	}
-}
-
 bool Witch_HasAnyTankOrPinNear(const float pos[3], float tankRange)
 {
 	float tPos[3];
@@ -622,7 +589,7 @@ Action Witch_Timer_Tick(Handle timer)
 			&& wEnt > MaxClients && IsValidEntity(wEnt)
 			&& (!HasEntProp(wEnt, Prop_Data, "m_iHealth") || GetEntProp(wEnt, Prop_Data, "m_iHealth") > 0)
 			&& !L4D_IsPlayerIncapacitated(bot) && !L4D_IsPlayerPinned(bot) && !L4D_IsPlayerHangingFromLedge(bot)
-			&& !g_bHazardEscaping[bot] && !g_bFormationRescuing[bot] && !g_bReviveGoing[bot]);
+			&& !g_bHazardEscaping[bot] && !g_bFormationRescuing[bot] && !g_bReviveGoing[bot] && !g_bBotHealChanneled[bot]);
 
 		int wpn = -1, clip = 0;
 		char wpnCls[32];
@@ -783,7 +750,7 @@ Action Witch_Timer_Tick(Handle timer)
 				if (L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
 				if (GetEntityMoveType(b) == MOVETYPE_LADDER) continue;
 				if (GetEntPropEnt(b, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(b, Prop_Send, "m_iCurrentUseAction") != 0) continue;
-				if (g_bHazardEscaping[b] || g_bFormationRescuing[b] || g_bTriggerActive[b] || g_bHordeThrowing[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b]) continue;
+				if (g_bHazardEscaping[b] || g_bFormationRescuing[b] || g_bTriggerActive[b] || g_bHordeThrowing[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b] || g_bBotHealChanneled[b] || g_bBotJumping[b]) continue;
 
 				GetClientAbsOrigin(b, botPos);
 				if (BotAI_HasLivingCommonWithin(botPos, 11025.0)) continue; // Clear point-blank zombies first
@@ -1186,7 +1153,7 @@ bool Witch_OnPlayerRunCmd_Crown(int client, int &buttons, float vel[3], float an
 bool Witch_OnPlayerRunCmd_Stealth(int client, int &buttons, float vel[3], const float angles[3])
 {
 	if (!g_bWitchStealthEnable || !g_bWitchStealth[client] || g_bWitchCrowning[client]) return false;
-	if (!BotAI_IsAliveBot(client) || g_bHazardEscaping[client] || g_bFormationRescuing[client]) return false;
+	if (!BotAI_IsAliveBot(client) || g_bHazardEscaping[client] || g_bFormationRescuing[client] || g_bBotJumping[client]) return false;
 	if (g_bCombatKitingTank[client] || g_bCombatFlankingRiot[client] || g_bLadderClearing[client] || g_bEndZoneEntering[client]) return false;
 	if (GetEntityMoveType(client) == MOVETYPE_LADDER) return false;
 	if (L4D_IsPlayerIncapacitated(client) || L4D_IsPlayerPinned(client) || L4D_IsPlayerHangingFromLedge(client)) return false;
@@ -1357,7 +1324,7 @@ Action Witch_Cmd_Crown(int client, int args)
 	{
 		if (!BotAI_IsAliveBot(b) || L4D_IsPlayerIncapacitated(b) || L4D_IsPlayerPinned(b) || L4D_IsPlayerHangingFromLedge(b)) continue;
 		if (GetEntityMoveType(b) == MOVETYPE_LADDER || g_bHazardEscaping[b] || g_bFormationRescuing[b]
-			|| g_bTriggerActive[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b])
+			|| g_bTriggerActive[b] || g_bReviveGoing[b] || g_bLadderWaiting[b] || g_bLadderClearing[b] || g_bDoorClosingBot[b] || g_bEndZoneEntering[b] || g_bBotHealChanneled[b] || g_bBotJumping[b])
 			continue;
 
 		int wpn, clip;

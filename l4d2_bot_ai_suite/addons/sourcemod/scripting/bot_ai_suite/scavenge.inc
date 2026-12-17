@@ -1036,14 +1036,22 @@ Action Scavenge_Timer_Scan(Handle timer)
 
 		int leader = Scavenge_GetRefHuman(bot, eligPos[b]);
 		bool hasLeader = (leader > 0);
+		float botToLeader = 0.0;
+		bool leaderSprinting = false;
 		if (hasLeader)
 		{
 			GetClientAbsOrigin(leader, leaderPos);
-			if (!inStartSafe && !inEndSafe && GetVectorDistance(eligPos[b], leaderPos) > g_fScavLeash) continue;
+			botToLeader = GetVectorDistance(eligPos[b], leaderPos);
+			leaderSprinting = (!inStartSafe && !inEndSafe && g_fFormLeaderSpeed[leader] >= 145.0);
+			if (!inStartSafe && !inEndSafe && botToLeader > g_fScavLeash) continue;
+			// Don't peel off scavenging when already lagging behind a sprinting human!
+			if (leaderSprinting && botToLeader >= 340.0) continue;
 		}
 
 		// End saferoom: allow grabbing supplies strictly INSIDE the saferoom (<= 280u), NEVER walk back outside!
+		// When human is sprinting ahead, only grab supplies right along our path (<= 180u).
 		float effRange = inEndSafe ? ((g_fScavRange < 280.0) ? g_fScavRange : 280.0) : g_fScavRange;
+		if (leaderSprinting && botToLeader >= 210.0 && effRange > 180.0) effRange = 180.0;
 
 		int bestIdx = -1;
 		float bestScore  = -999999.0;
@@ -1237,7 +1245,8 @@ Action Scavenge_Timer_Monitor(Handle timer)
 			if (leader > 0)
 			{
 				GetClientAbsOrigin(leader, leaderPos);
-				if (GetVectorDistance(botPos, leaderPos) > (g_fScavLeash + 200.0))
+				float dLeader = GetVectorDistance(botPos, leaderPos);
+				if (dLeader > (g_fScavLeash + 200.0) || (g_fFormLeaderSpeed[leader] >= 150.0 && dLeader > 420.0))
 				{
 					g_fScavNextScan[bot] = now + 1.5;
 					Scavenge_ClearBot(bot, true);

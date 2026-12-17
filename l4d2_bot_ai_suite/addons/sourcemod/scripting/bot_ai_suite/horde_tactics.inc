@@ -10,6 +10,7 @@
 #define HORDE_MAX_CI 112
 
 ConVar g_hHordeDefEnable;
+ConVar g_hHordeRearGuard;
 ConVar g_hHordeSearchRange;
 ConVar g_hHordeGrenadeEnable;
 ConVar g_hHordeGrenadeCD;
@@ -58,6 +59,7 @@ ArrayList g_hHordeBfsAdj = null;
 void Horde_Init()
 {
 	g_hHordeDefEnable     = CreateConVar("l4d2_bot_ai_horde_defense", "1", "[尸潮战术] 0=关闭, 1=刷尸潮时跟随人类玩家当前位置防守(人在房间/墙角/掩体旁则同贴该墙防守，在空旷处则按队形防守，不擅自离队找掩体)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hHordeRearGuard     = CreateConVar("l4d2_bot_ai_horde_rear_guard", "1", "[尸潮战术] 0=保持原阵型, 1=刷尸潮时AI自动退守人类玩家后排掩护(严禁跑至人类枪口前方导致黑枪)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hHordeSearchRange   = CreateConVar("l4d2_bot_ai_horde_search_range", "160.0", "[尸潮战术] 检测人类玩家身旁是否有墙面/房间/掩体的贴靠判定半径(仅围绕人类当前所在位置，不跑远找掩体)", FCVAR_NOTIFY, true, 90.0, true, 300.0);
 	g_hHordeGrenadeEnable = CreateConVar("l4d2_bot_ai_horde_grenade", "1", "[尸潮投掷] 0=关闭, 1=仅在尸潮或队友被尸潮围困时预判丢向刷怪方向/尸潮聚集点(绝不乱丢)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hHordeGrenadeCD     = CreateConVar("l4d2_bot_ai_horde_grenade_cd", "15.0", "[尸潮投掷] 全队两次AI投掷手雷的最短冷却间隔(秒)", FCVAR_NOTIFY, true, 5.0, true, 60.0);
@@ -65,6 +67,7 @@ void Horde_Init()
 	g_hHordeSaveMoloTank  = CreateConVar("l4d2_bot_ai_horde_save_molo_tank", "1", "[尸潮投掷] 0=关闭, 1=本关Tank未出现或未死亡前(及终关)保留燃烧瓶专用于烧Tank，见到Tank主动丢火瓶", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_hHordeDefEnable.AddChangeHook(Horde_OnCvarChanged);
+	g_hHordeRearGuard.AddChangeHook(Horde_OnCvarChanged);
 	g_hHordeSearchRange.AddChangeHook(Horde_OnCvarChanged);
 	g_hHordeGrenadeEnable.AddChangeHook(Horde_OnCvarChanged);
 	g_hHordeGrenadeCD.AddChangeHook(Horde_OnCvarChanged);
@@ -88,6 +91,7 @@ void Horde_OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newV
 void Horde_RefreshCvars()
 {
 	g_bHordeDefEnable     = g_hHordeDefEnable.BoolValue;
+	g_bHordeRearGuard     = g_hHordeRearGuard.BoolValue;
 	g_fHordeSearchRange   = g_hHordeSearchRange.FloatValue;
 	g_bHordeGrenadeEnable = g_hHordeGrenadeEnable.BoolValue;
 	g_fHordeGrenadeCD     = g_hHordeGrenadeCD.FloatValue;
@@ -271,6 +275,7 @@ bool Horde_IsBotFreeToThrow(int bot)
 	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
 	if (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bWitchCrowning[bot] || g_bReviveGoing[bot]
 		|| g_bDoorClosingBot[bot] || g_bEndZoneEntering[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot]
+		|| g_bBotHealChanneled[bot] || g_bBotJumping[bot]
 		|| g_bTriggerActive[bot] || g_bHordeThrowing[bot])
 	{
 		return false;
@@ -994,7 +999,7 @@ bool Horde_EvaluateSpotGeometry(int leader, const float candPos[3], float wallCh
 	TR_TraceRayFilter(fStart, fEnd, MASK_PLAYERSOLID_BRUSHONLY, RayType_EndPoint, BotAI_TraceFilter_WorldOnly, leader);
 	bool hasFloor = TR_DidHit();
 	if (hasFloor) TR_GetEndPosition(holdPos);
-	if (!hasFloor) holdPos = candPos;
+	if (!hasFloor || !BotAI_IsPointOnWalkableNav(holdPos, 44.0, 6.0, true)) holdPos = candPos;
 
 	if (BotAI_IsHazardNear(holdPos, 22500.0)) return false;
 
@@ -1183,24 +1188,65 @@ void Horde_ComputeBotWallSlot(int leader, const float anchor[3], float watchYaw,
 		}
 		else
 		{
-			// Tight corner wall on this side: step slightly forward along the side wall (never into another room!)
-			float sideStep[3];
-			sideStep[0] = anchor[0] + Cosine(fwdRad) * (FloatAbs(off) * 0.72);
-			sideStep[1] = anchor[1] + Sine(fwdRad) * (FloatAbs(off) * 0.72);
-			sideStep[2] = anchor[2];
+			// Tight corner wall on this side: NEVER step forward into the human's firing arc!
+			// When protecting a human, stay safely tucked near the back wall/rear flank; only step along side wall in all-bot mode.
+			if (!isHumanLeader || !g_bHordeRearGuard)
+			{
+				float sideStep[3];
+				sideStep[0] = anchor[0] + Cosine(fwdRad) * (FloatAbs(off) * 0.72);
+				sideStep[1] = anchor[1] + Sine(fwdRad) * (FloatAbs(off) * 0.72);
+				sideStep[2] = anchor[2];
 
-			float se[3];
-			se = sideStep; se[2] += 36.0;
-			TR_TraceRayFilter(s, se, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
-			if (!TR_DidHit()) desired = sideStep;
-			else desired = anchor;
+				float se[3];
+				se = sideStep; se[2] += 36.0;
+				TR_TraceRayFilter(s, se, MASK_SOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, leader);
+				if (!TR_DidHit()) desired = sideStep;
+				else desired = anchor;
+			}
+			else
+			{
+				desired = anchor;
+			}
 		}
 	}
 
-	// Verify bot slot stays on the SAME platform height, free of hazards/calm Witches, and within sight of leader
+	// Strict Horde Rear-Guard Check: NEVER place a wall-hold bot in front of the human's live aiming/firing cone!
 	if (isHumanLeader)
 	{
-		BotAI_NudgeSlotOutOfHumanFireLine(leader, desired, 48.0, 260.0);
+		if (g_bHordeRearGuard)
+		{
+			float hEye[3], hFwd[2], hRight[2], hSlope, along, lat;
+			if (BotAI_GetHumanAimFrame(leader, hEye, hFwd, hRight, hSlope)
+				&& BotAI_ProjectPointOnFrame(desired, hEye, hFwd, hRight, hSlope, along, lat)
+				&& along > 14.0 && FloatAbs(lat) < 74.0)
+			{
+				// Relocate behind the human's aiming plane (rear-left / rear-right / direct rear)
+				float sideSgn = (slotIdx % 2 == 0) ? 1.0 : -1.0;
+				static const float rearBack[3] = { 76.0, 76.0, 96.0 };
+				static const float rearLat[3]  = { 48.0, -48.0, 0.0 };
+				bool placedRear = false;
+				for (int attempt = 0; attempt < 3; attempt++)
+				{
+					float rCand[3];
+					rCand[0] = leaderPos[0] - hFwd[0] * rearBack[attempt] + hRight[0] * (rearLat[attempt] * sideSgn);
+					rCand[1] = leaderPos[1] - hFwd[1] * rearBack[attempt] + hRight[1] * (rearLat[attempt] * sideSgn);
+					rCand[2] = leaderPos[2];
+					if (BotAI_HasWalkableDirectPath(leader, leaderPos, rCand)
+						&& !BotAI_IsHazardNear(rCand, 15625.0)
+						&& !Witch_WouldBlastDisturbCalm(rCand, 220.0))
+					{
+						desired = rCand;
+						placedRear = true;
+						break;
+					}
+				}
+				if (!placedRear)
+				{
+					desired = anchor;
+				}
+			}
+		}
+		BotAI_NudgeSlotOutOfHumanFireLine(leader, desired, 56.0, 300.0);
 	}
 
 	float fS[3], fE[3];
@@ -1221,7 +1267,7 @@ void Horde_ComputeBotWallSlot(int leader, const float anchor[3], float watchYaw,
 
 	float dEye[3];
 	dEye = desired; dEye[2] += 36.0;
-	if (!sameFloor || !BotAI_HasSightLOS(leader, leaderEye, dEye, -1) || GetVectorDistance(leaderPos, desired) > 175.0
+	if (!sameFloor || !BotAI_IsPointOnWalkableNav(desired, 44.0, 6.0, true) || !BotAI_HasSightLOS(leader, leaderEye, dEye, -1) || GetVectorDistance(leaderPos, desired) > 175.0
 		|| BotAI_IsHazardNear(desired, 15625.0) || Witch_WouldBlastDisturbCalm(desired, 220.0))
 	{
 		desired = anchor;
@@ -1259,7 +1305,7 @@ void Horde_UpdateDefenseHolds(float now, const float ciPos[HORDE_MAX_CI][3], int
 		}
 
 		bool needReeval = (now >= g_fHordeLeaderNextEval[h]
-			|| GetVectorDistance(leaderPos, g_fHordeLeaderEvalPos[h]) > 65.0
+			|| GetVectorDistance(leaderPos, g_fHordeLeaderEvalPos[h]) > 45.0
 			|| (g_bHordeLeaderHasHold[h] && BotAI_IsHazardNear(g_fHordeLeaderAnchor[h], 22500.0)));
 
 		if (needReeval)
@@ -1338,10 +1384,10 @@ void Horde_UpdateDefenseHolds(float now, const float ciPos[HORDE_MAX_CI][3], int
 		if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot)
 			|| g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot]
 			|| g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot]
-			|| g_bReviveGoing[bot] || g_bWitchCrowning[bot]
+			|| g_bReviveGoing[bot] || g_bWitchCrowning[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot]
 			|| GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0)
 		{
-			if ((g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot]) && g_bHordeBotMoving[bot])
+			if ((g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot]) && g_bHordeBotMoving[bot])
 			{
 				BotAI_SafeResetBotMove(bot, MOD_HORDE_HOLD);
 			}
@@ -1747,7 +1793,8 @@ bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float 
 	if (g_bCombatFlankingRiot[client] || g_bCombatKitingTank[client] || g_bCombatChargingDodge[client]
 		|| g_bHazardEscaping[client] || g_bFormationRescuing[client] || g_bTriggerActive[client]
 		|| g_bHordeThrowing[client] || g_bDoorClosingBot[client] || g_bLadderWaiting[client]
-		|| g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client])
+		|| g_bLadderClearing[client] || g_bEndZoneEntering[client] || g_bReviveGoing[client] || g_bWitchCrowning[client]
+		|| g_bBotHealChanneled[client] || g_bBotJumping[client])
 	{
 		return false;
 	}
@@ -1779,6 +1826,7 @@ bool Horde_OnPlayerRunCmd_Defense(int client, int &buttons, float vel[3], float 
 			float speed = (distXY > 120.0) ? 245.0 : 185.0;
 			BotAI_SetWorldMoveDir(angles, dx / distXY, dy / distXY, speed, vel);
 			buttons &= ~IN_DUCK;
+			g_bBotDirectStrafe[client] = true;
 			changed = true;
 		}
 		else

@@ -15,7 +15,7 @@ Review the required extensions, library plugins, and companion files before depl
 | **Base Runtime** | MetaMod:Source + **SourceMod 1.11+** (bundled `.smx` binaries are compiled on SourceMod 1.12) | — | SourceMod plugins cannot load |
 | **`l4d2_bot_ai_suite.smx`** | **Left 4 DHooks Direct** (`left4dhooks.smx`) | 1. **DHooks** + bundled `gamedata/l4d2_bot_ai_suite.txt`<br>2. **Actions** extension (`actions.ext`)<br>3. Bundled **`l4d2_item_hint.smx`** | Without DHooks/gamedata, nav-area spit/fire blocking is skipped; without Actions, safe-revive pausing is skipped; without `l4d2_item_hint`, bot auto-marking is skipped |
 | **`l4d2_item_hint.smx`** | **Left 4 DHooks Direct**, bundled `gamedata/l4d2_item_hint.txt` & `translations/l4d2_item_hint.phrases.txt` | `LMC` overlay model plugin | Missing gamedata causes `SetFailState` on load |
-| **`l4d2_vote_change.smx`** | **Left 4 DHooks Direct**, **builtinvotes**, **sourcescramble**, **`l4d2_mission_manager.smx`**, map phrase files (`maps_*.phrases` / `missions_*.phrases`) | 1. **`l4dtoolz`** (`sv_maxplayers`)<br>2. `l4d2_custom_difficulty.smx`<br>3. [`l4d2_ondemand_maps`](https://github.com/CHN-WolF/l4d2_ondemand_maps)<br>4. `pause.smx`<br>5. `l4d2_bot_ai_suite.smx` (AI formation switch) | Without `l4dtoolz`, Server Slots & `!slots` are disabled; without `l4d2_ondemand_maps`, only mounted custom maps appear; without `pause.smx`, falls back to native `sv_pausable` |
+| **`l4d2_vote_change.smx`** | **Left 4 DHooks Direct**, **builtinvotes**, **sourcescramble**, **`l4d2_mission_manager.smx`**, map phrase files (`maps_*.phrases` / `missions_*.phrases`) | 1. **`l4dtoolz`** (`sv_maxplayers`)<br>2. `l4d2_custom_difficulty.smx`<br>3. [`l4d2_ondemand_maps`](https://github.com/CHN-WolF/l4d2_ondemand_maps)<br>4. `pause.smx` | Without `l4dtoolz`, Server Slots & `!slots` are disabled; without `l4d2_ondemand_maps`, only mounted custom maps appear; without `pause.smx`, falls back to native `sv_pausable` |
 | **`sm_l4d_mapchanger.smx`** | **Left 4 DHooks Direct**, **`l4d2_mission_manager.smx`**, bundled **`translations/**/basevotes.phrases.txt`** & `sm_l4d_mapchanger.phrases.txt`, `maps_*.phrases`, `missions_*.phrases` | [`l4d2_ondemand_maps`](https://github.com/CHN-WolF/l4d2_ondemand_maps) | Keep `translations/**/basevotes.phrases.txt` even if `basevotes.smx` is removed, or map-change messages will report missing phrases |
 
 ---
@@ -42,20 +42,17 @@ This repository contains only **original and modified plugins**. Install unmodif
 
 ### 1. Survivor Bot AI Suite (`l4d2_bot_ai_suite`)
 
-- **Origin & Version**: Original, `v1.9.1` (10-module unified architecture)
+- **Origin & Version**: Original, `v1.10.0` (12-module unified architecture)
 - **Config File**: `cfg/sourcemod/l4d2_bot_ai_suite.cfg`
 
 #### Commands
 
 | Command | Access | Description |
 | :--- | :---: | :--- |
-| `!formation` / `!formation 0\|1\|2` | Everyone | Displays the current formation or switches formation and **persists it back to the config file** (disk write can be restricted to admins via `l4d2_bot_ai_formation_save_admin_only`) |
-| `!buddy` | Everyone | Displays the current formation, each human player's assigned escort bots, and coverage sectors |
-| `!follow` | Everyone | Calls your assigned escort bots to immediately regroup and defend around you |
 | `!trigger` | Everyone | Dispatches the nearest idle bot to walk over and activate the targeted or nearby switch/finale radio |
 | `!crown` | Everyone | Orders a nearby loaded shotgun or sniper bot to immediately eliminate a calm Witch |
 
-#### ConVar Reference (99 ConVars)
+#### ConVar Reference (96 ConVars)
 
 ##### 1.1 Human-Like Combat & Vision (`combat.inc`, 24 ConVars)
 
@@ -84,23 +81,14 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_m60_no_drop` | `"1"` | Keep bot M60 when 150 rounds run empty, auto-switch to secondary, and refill back to 150 at ammo piles (compatible with `l4d2_M60_nodrop_ammopile_patch`) |
 | `l4d2_bot_ai_combat_charger_dodge` | `"1"` | Actively sidestep to a safe side when a Charger begins charging toward the bot |
 | `l4d2_bot_ai_combat_tank_kite` | `"1"` | Kite Tanks at a safe distance with continuous shoot-while-retreating, NavMesh BFS corner escape, and brief point-blank punch-dodge bursts |
-| `l4d2_bot_ai_combat_tank_safe_dist` | `"600.0"` | Minimum safe distance maintained from Tanks (continuously shoots while retreating, using brief forward bursts only under `<195u` imminent punch danger) |
+| `l4d2_bot_ai_combat_tank_safe_dist` | `"600.0"` | Minimum safe distance maintained from Tanks (continuously shoots while retreating, using brief forward bursts under `<195u` or fast-closing `<235u` punch danger) |
 
-##### 1.2 Escort Formation, Fireline Avoidance, Elevation & SI Marking (`formation.inc` / core, 20 ConVars)
+##### 1.2 Squad Assist, Catch-Up, Smart Jumping, Fireline Avoidance, Elevation & SI Marking (`squad_assist.inc` / `jump_assist.inc` / core, 11 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
-| `l4d2_bot_ai_formation_enable` | `"1"` | Master toggle for per-human escort splitting and tactical formations |
-| `l4d2_bot_ai_formation_mode` | `"0"` | Formation layout (`0` = rear 360° diamond, `1` = 3-front arc + 1 rear, `2` = 2-front + 2-rear; `!formation` auto-saves) |
-| `l4d2_bot_ai_formation_dist` | `"120.0"` | Base formation radius around the leader |
-| `l4d2_bot_ai_formation_follow_dist` | `"195.0"` | Distance threshold before a bot repositions back to its slot |
-| `l4d2_bot_ai_formation_stop_dist` | `"85.0"` | Arrival radius where the bot stops adjusting |
-| `l4d2_bot_ai_formation_combat_range` | `"420.0"` | Pause formation positioning to fight when SI are within this distance |
-| `l4d2_bot_ai_formation_tank_range` | `"650.0"` | Allow free kiting/positioning when a Tank is within this distance |
-| `l4d2_bot_ai_formation_overwatch` | `"1"` | Smooth sector scanning while out of combat |
-| `l4d2_bot_ai_formation_announce` | `"1"` | Notify players privately when escort assignments change |
-| `l4d2_bot_ai_formation_save_admin_only` | `"0"` | `0` = any player's `!formation` persists to cfg, `1` = only admins may write disk cfg |
-| `l4d2_bot_ai_formation_teleport_dist` | `"0.0"` | Teleport stuck bots lagging beyond this distance for 8s (`0.0` = disabled) |
+| `l4d2_bot_ai_catchup_dist` | `"280.0"` | Distance threshold at which lagging bots enter fast run-and-gun catch-up behind an advancing human (`0` = off) |
+| `l4d2_bot_ai_smart_jump` | `"1"` | Replay verified human jump shortcuts and proactively crouch-jump over low obstacles/ledges instead of taking long detours |
 | `l4d2_bot_ai_avoid_fireline` | `"1"` | Actively avoid human lines of fire (never cross muzzles; crouch in narrow 1-lane halls) |
 | `l4d2_bot_ai_elevation_regroup` | `"1"` | Prioritize moving onto the human's elevated platform/stairs during waves |
 | `l4d2_bot_ai_ladder_queue` | `"1"` | Queue bots one-by-one on ladders while waiting bots hold cover |
@@ -139,7 +127,7 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_trigger_announce` | `"1"` | Announce in chat when a bot triggers a switch |
 | `l4d2_bot_ai_trigger_auto_mark` | `"1"` | Automatically mark triggered switch positions via `l4d2_item_hint` |
 
-##### 1.4 Physical Door Closing, Hazard Avoidance, Safe Revive, Horde Tactics, Witch Control & Radio Fix (32 ConVars)
+##### 1.4 Physical Door Closing, Hazard Avoidance, Safe Revive, Tactical Healing, Horde Tactics, Witch Control & Radio Fix (38 ConVars)
 
 | ConVar | Default | Description |
 | :--- | :---: | :--- |
@@ -165,7 +153,13 @@ This repository contains only **original and modified plugins**. Install unmodif
 | `l4d2_bot_ai_safe_revive_si_range` | `"320.0"` | Clear living SI within this range before reviving (`0` = ignore) |
 | `l4d2_bot_ai_safe_revive_ci_range` | `"200.0"` | Radius used to count nearby Common Infected |
 | `l4d2_bot_ai_safe_revive_ci_count` | `"6"` | Clear commons first if count in radius reaches this threshold (`0` = ignore) |
+| `l4d2_bot_ai_heal_enable` | `"1"` | Proactively pack medkits on temp/low permanent HP during finales, Tanks, or upcoming Tanks ahead, and pop pills/adrenaline on the move before limping |
+| `l4d2_bot_ai_heal_temp_perm_hp` | `"45"` | Permanent HP threshold (ignoring temp HP) to safely pack a medkit during finales, living Tanks, or an upcoming Tank within 20% map flow ahead while total HP `<=82` |
+| `l4d2_bot_ai_heal_safe_perm_hp` | `"40"` | Permanent HP threshold to proactively pack a medkit while calm and safe with total HP `<=68` (`0` = finale/Tank only) |
+| `l4d2_bot_ai_heal_pills_hp` | `"48"` | Effective HP threshold to consume Pain Pills or Adrenaline on the move during Tanks/hordes/finales/catch-up before `<40` limp speed |
+| `l4d2_bot_ai_heal_tank_dist` | `"520.0"` | Minimum safe distance from a Tank required to channel a 5s medkit (closer Tanks trigger mobile pills/adrenaline instead) |
 | `l4d2_bot_ai_horde_defense` | `"1"` | Hold beside the human during hordes (hug room walls/corners if near cover, or hold formation in open areas) |
+| `l4d2_bot_ai_horde_rear_guard` | `"1"` | Automatically move bots behind the human's live aiming plane during hordes to cover the rear without entering the line of fire |
 | `l4d2_bot_ai_horde_search_range` | `"160.0"` | Search radius around the human to detect adjacent walls/rooms/cover |
 | `l4d2_bot_ai_horde_grenade` | `"1"` | Throw predictive grenades only toward incoming hordes or surrounded teammates |
 | `l4d2_bot_ai_horde_grenade_cd` | `"15.0"` | Minimum team-wide cooldown between AI grenade throws (seconds) |
@@ -217,14 +211,14 @@ native bool L4D2_ItemHint_MarkSpot(int client, const float pos[3]);
 #### Enhancements Over Upstream
 
 1. **Merged `l4d_slot_vote`**: Built-in `!slots` / `!maxslots`, `!nospec` / `!kickspec`, and main-menu "Kick All Spectators", adding configurable slot min/max bounds, post-change `sv_maxplayers` lock, admin instant override without voting, and an optional toggle to block non-admins from initiating slot/kick-spec votes.
-2. **Streamlined Command & Expanded Menus**: Main command shortened to `!vote` / `!votes`; Main Vote adds **Select Chapter in Current Campaign**, **Restart Campaign (Chapter 1)**, **Pause / Resume Game** (supports `pause.smx` with native `sv_pausable` fallback), and **Allow / Disallow Spectators to Vote**; Top Menu adds **Game Mode Switch** (Coop/Realism/Survival/Versus/Scavenge), **13 Mutation Modes** (Ironman, Last Man on Earth, Headshot!, Bleed Out, Hard Eight, Four Swordsmen, Chainsaw Massacre, Room For One, Healthpackalypse!, Realism Versus, Gib Fest, Taaannnkk!, Healing Gnome), and **AI Formation Switch** (linked to `l4d2_bot_ai_suite`).
+2. **Streamlined Command & Expanded Menus**: Main command shortened to `!vote` / `!votes`; Main Vote adds **Select Chapter in Current Campaign**, **Restart Campaign (Chapter 1)**, **Pause / Resume Game** (supports `pause.smx` with native `sv_pausable` fallback), and **Allow / Disallow Spectators to Vote**; Top Menu adds **Game Mode Switch** (Coop/Realism/Survival/Versus/Scavenge) and **13 Mutation Modes** (Ironman, Last Man on Earth, Headshot!, Bleed Out, Hard Eight, Four Swordsmen, Chainsaw Massacre, Room For One, Healthpackalypse!, Realism Versus, Gib Fest, Taaannnkk!, Healing Gnome).
 3. **Optional On-Demand Map Library Integration**: Automatically detects `l4d2_ondemand_maps` so custom map menus and `!newmapvote` include unmounted campaigns and switch via `OnDemand_ChangeLevel`.
 
 #### Commands
 
 | Command | Access | Description |
 | :--- | :---: | :--- |
-| `!vote` / `!votes` | Everyone | Opens the main vote menu (Main Vote / Difficulty / Game Mode / Mutations / AI Formation / Custom Votes) |
+| `!vote` / `!votes` | Everyone | Opens the main vote menu (Main Vote / Difficulty / Game Mode / Mutations / Custom Votes) |
 | `!customvotes` | Everyone | Opens the custom vote menu directly (`data/l4d2_vote_change.cfg`) |
 | `!newmapvote [keyword]` | Everyone | Fuzzy-searches and votes for custom campaigns (including unmounted on-demand maps if installed) |
 | `!slots [num]` / `!maxslots [num]` | Everyone / Admin Instant | Opens slot menu or starts a slot vote (also works via console `sm_slots <num>`); admins matching `l4d2_vote_change_slot_admin_flag` apply immediately |
@@ -316,3 +310,24 @@ Config file path: `cfg/l4d2_custom_cvars.cfg` (loaded by adding `exec l4d2_custo
 | `sb_friend_immobilized_reaction_time_normal` / `_hard` / `_expert` / `_vs` | `0.15` | Reaction delay when a teammate is pinned across all difficulties (seconds) |
 | `sb_min_attention_notice_time` | `0.15` | Minimum attention notice delay (seconds) |
 | `sb_combat_saccade_speed` / `sb_normal_saccade_speed` | `600` / `260` | Smooth human-like combat and idle turning speeds |
+
+---
+
+### 6. Windows SRCDS SV Unlock Plugin (`srcds_timer_unlock`)
+
+For Windows 10/11 servers. Loads as a native VSP plugin (works standalone or alongside Metamod/SourceMod).
+
+- **Install**: Merge `srcds_timer_unlock\addons\` into your server's `left4dead2\addons\` folder.
+- **Recommended**: Run `srcds_timer_unlock\tools\配置srcds免电源节流.bat` as administrator, choose `1`, and drop in your server root folder (e.g. `E:\l4d2`) or `srcds.exe` to prevent Windows from throttling background timers.
+- **Verify**: Run `plugin_print` in the SRCDS console and look for `L4D2 SRCDS Per-Process Timer Unlock v1.1 (Zero-Driver)`, or inspect `left4dead2\addons\srcds_timer_unlock\srcds_timer_unlock.log`.
+
+`addons/srcds_timer_unlock/srcds_timer_unlock.ini` options:
+
+| Key | Default | Description |
+| :--- | :---: | :--- |
+| `TargetResolution100ns` | `5000` | Process timer resolution in 100 ns units (`5000` = 0.5 ms, `10000` = 1.0 ms, `0` = finest hardware resolution) |
+| `HighResSleep1` | `1` | `1` = replace `Sleep(1)` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` to break the ~667 FPS alignment cap; `0` = off |
+| `Sleep1TargetUs` | `500` | Target sleep microseconds when `HighResSleep1=1` (`100`–`1000`) |
+| `ReassertIntervalMs` | `5000` | Re-assert interval (ms) to guard against `timeBeginPeriod(1)` resets (`0` = off) |
+| `HighPriority` | `0` | `1` = set `srcds.exe` to `HIGH_PRIORITY_CLASS` |
+| `LogToConsole` / `LogToFile` | `1` / `1` | Toggle console and `.log` file output |

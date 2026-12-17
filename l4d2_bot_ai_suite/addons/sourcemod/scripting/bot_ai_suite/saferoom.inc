@@ -395,12 +395,49 @@ void Saferoom_GetDoorGeometry(int door, float outOrig[3], float outCenter[3], fl
 	}
 }
 
-// Physical arm's-reach distance (minimum of distance to hinge origin and distance to leaf center)
-float Saferoom_GetPhysicalDoorDistXY(const float botPos[3], const float doorOrig[3], const float doorCenter[3])
+// Physical arm's-reach distance (minimum XY distance to hinge origin, open door leaf center, and closed doorway midpoint)
+float Saferoom_GetPhysicalDoorDistXY(const float botPos[3], const float doorOrig[3], const float doorCenter[3], const float doorwayMid[3])
 {
 	float dHinge  = BotAI_GetDistXY(botPos, doorOrig);
 	float dCenter = BotAI_GetDistXY(botPos, doorCenter);
-	return (dCenter < dHinge) ? dCenter : dHinge;
+	float dMid    = BotAI_GetDistXY(botPos, doorwayMid);
+	float best    = (dCenter < dHinge) ? dCenter : dHinge;
+	if (dMid < best) best = dMid;
+	return best;
+}
+
+// Door-aware line-of-sight check: passes `door` as targetEnt to BotAI_HasSightLOS so hitting the door leaf itself
+// counts as clear sight (unlike BotAI_HasWorldLOS which wrongly treated the door entity itself as a wall!).
+// Also falls back to doorway midpoint & hinge for outward-opening saferoom doors folded behind the outer doorframe!
+bool Saferoom_FindVisibleDoorPoint(int bot, const float botEye[3], int door, const float doorCenter[3], const float doorOrig[3], const float doorwayMid[3], float outLookPos[3])
+{
+	if (BotAI_HasSightLOS(bot, botEye, doorCenter, door))
+	{
+		outLookPos = doorCenter;
+		return true;
+	}
+
+	float midChest[3];
+	midChest[0] = doorwayMid[0];
+	midChest[1] = doorwayMid[1];
+	midChest[2] = doorCenter[2];
+	if (BotAI_HasSightLOS(bot, botEye, midChest, door))
+	{
+		outLookPos = midChest;
+		return true;
+	}
+
+	float hingeChest[3];
+	hingeChest[0] = doorOrig[0];
+	hingeChest[1] = doorOrig[1];
+	hingeChest[2] = doorCenter[2];
+	if (BotAI_HasSightLOS(bot, botEye, hingeChest, door))
+	{
+		outLookPos = hingeChest;
+		return true;
+	}
+
+	return false;
 }
 
 // Ensures NO survivor is standing inside the doorway and ALL nearby teammates are on the SAME side of the door!
@@ -450,14 +487,23 @@ void Saferoom_ComputeWalkGoalOnSide(const float botPos[3], const float doorwayMi
 	{
 		float rx = botPos[0] - doorwayMid[0];
 		float ry = botPos[1] - doorwayMid[1];
-		float sgn = ((rx * normXY[0] + ry * normXY[1]) >= 0.0) ? 1.0 : -1.0;
+		float prefSgn = ((rx * normXY[0] + ry * normXY[1]) >= 0.0) ? 1.0 : -1.0;
 
-		outGoal[0] = doorwayMid[0] + normXY[0] * (sgn * 54.0);
-		outGoal[1] = doorwayMid[1] + normXY[1] * (sgn * 54.0);
-		outGoal[2] = botPos[2];
-		if (!requireEndSafe || L4D_IsPositionInLastCheckpoint(outGoal))
+		static const float dists[2] = { 54.0, 42.0 };
+		int sideAttempts = requireEndSafe ? 2 : 1;
+		for (int s = 0; s < sideAttempts; s++)
 		{
-			return;
+			float sgn = (s == 0) ? prefSgn : -prefSgn;
+			for (int d = 0; d < 2; d++)
+			{
+				outGoal[0] = doorwayMid[0] + normXY[0] * (sgn * dists[d]);
+				outGoal[1] = doorwayMid[1] + normXY[1] * (sgn * dists[d]);
+				outGoal[2] = botPos[2];
+				if (!requireEndSafe || L4D_IsPositionInLastCheckpoint(outGoal))
+				{
+					return;
+				}
+			}
 		}
 	}
 
@@ -477,7 +523,7 @@ void Saferoom_ComputeWalkGoalOnSide(const float botPos[3], const float doorwayMi
 	outGoal = botPos;
 }
 
-void Saferoom_AssignDoorTask(int bot, int door, bool isSafe, const float walkGoal[3], const float lookPos[3], float now)
+void Saferoom_AssignDoorTask(int bot, int door, bool isSafe, const float walkGoal[3], const float lookPos[3], float now, bool alreadyInReach = false)
 {
 	g_bDoorClosingBot[bot]   = true;
 	g_iDoorTargetRef[bot]    = EntIndexToEntRef(door);
@@ -485,18 +531,31 @@ void Saferoom_AssignDoorTask(int bot, int door, bool isSafe, const float walkGoa
 	g_fDoorWalkGoal[bot]     = walkGoal;
 	g_fDoorLookPos[bot]      = lookPos;
 	g_fDoorStartTime[bot]    = now;
-	g_fDoorLastMoveCmd[bot]  = 0.0;
-	g_fDoorFaceStart[bot]    = 0.0;
+	if (alreadyInReach)
+	{
+		g_fDoorLastMoveCmd[bot] = now;
+		g_fDoorFaceStart[bot]   = now;
+		L4D2_CommandABot(bot, 0, BOT_CMD_RESET);
+	}
+	else
+	{
+		g_fDoorLastMoveCmd[bot] = now;
+		g_fDoorFaceStart[bot]   = 0.0;
+		L4D2_CommandABot(bot, 0, BOT_CMD_MOVE, g_fDoorWalkGoal[bot]);
+	}
 }
 
-bool Saferoom_IsBotAvailableForDoor(int bot)
+bool Saferoom_IsBotAvailableForDoor(int bot, bool forEndSafe = false)
 {
 	if (!BotAI_IsAliveBot(bot)) return false;
 	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerHangingFromLedge(bot) || L4D_IsPlayerPinned(bot)) return false;
 	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
 	if (GetEntPropEnt(bot, Prop_Send, "m_reviveTarget") > 0 || GetEntProp(bot, Prop_Send, "m_iCurrentUseAction") != 0) return false;
-	if (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot]) return false;
-	if (g_iCombatTargetKind[bot] == TGT_PIN_SI || g_iCombatTargetKind[bot] == TGT_BOOMER_SHV || g_iCombatTargetKind[bot] == TGT_LEAP_SI || g_iCombatTargetKind[bot] == TGT_CLOSE_CI || g_iCombatTargetKind[bot] == TGT_RIOT_FLANK)
+	if (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot]) return false;
+	if (g_iCombatTargetKind[bot] == TGT_PIN_SI || g_iCombatTargetKind[bot] == TGT_BOOMER_SHV || g_iCombatTargetKind[bot] == TGT_LEAP_SI)
+		return false;
+	// For ending saferoom closure, closing the door wins the map & locks zombies outside — don't abort over a trailing common!
+	if (!forEndSafe && (g_iCombatTargetKind[bot] == TGT_CLOSE_CI || g_iCombatTargetKind[bot] == TGT_RIOT_FLANK))
 		return false;
 	return true;
 }
@@ -603,11 +662,11 @@ void Saferoom_TickEndingDoor(float now)
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!Saferoom_IsBotAvailableForDoor(i) || g_bDoorClosingBot[i]) continue;
+		if (!Saferoom_IsBotAvailableForDoor(i, true) || g_bDoorClosingBot[i]) continue;
 		if (!L4D_IsInLastCheckpoint(i)) continue;
 
 		GetClientAbsOrigin(i, botPos);
-		float dist = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, doorCenter);
+		float dist = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, doorCenter, doorwayMid);
 		if (dist < closestDist)
 		{
 			closestDist = dist;
@@ -620,7 +679,7 @@ void Saferoom_TickEndingDoor(float now)
 	GetClientAbsOrigin(closestBot, botPos);
 	float walkGoal[3];
 	Saferoom_ComputeWalkGoalOnSide(botPos, doorwayMid, normXY, hasNorm, doorCenter, true, walkGoal);
-	Saferoom_AssignDoorTask(closestBot, door, true, walkGoal, doorCenter, now);
+	Saferoom_AssignDoorTask(closestBot, door, true, walkGoal, doorCenter, now, (closestDist <= g_fDoorMaxDist));
 }
 
 // ---- Step 2: Normal Map Doors (Horde Room Defense + Behind-Squad Close, Strictly Physical!) ----
@@ -715,7 +774,7 @@ void Saferoom_TickNormalDoors(float now)
 						: BotAI_HasLivingCommonWithin(botListPos[bi], 11025.0);
 					if (pbCommon) continue;
 
-					float d = Saferoom_GetPhysicalDoorDistXY(botListPos[bi], doorOrig, doorCenter);
+					float d = Saferoom_GetPhysicalDoorDistXY(botListPos[bi], doorOrig, doorCenter, doorwayMid);
 					if (d >= bestDist) continue;
 
 					// Verify bot isn't separated by a solid wall before assigning
@@ -731,7 +790,7 @@ void Saferoom_TickNormalDoors(float now)
 					GetClientAbsOrigin(bestBot, botPos);
 					float walkGoal[3];
 					Saferoom_ComputeWalkGoalOnSide(botPos, doorwayMid, normXY, hasNorm, doorCenter, false, walkGoal);
-					Saferoom_AssignDoorTask(bestBot, ent, false, walkGoal, doorCenter, now);
+					Saferoom_AssignDoorTask(bestBot, ent, false, walkGoal, doorCenter, now, (bestDist <= g_fDoorReachDist));
 					continue;
 				}
 			}
@@ -741,22 +800,29 @@ void Saferoom_TickNormalDoors(float now)
 		for (int bi = 0; bi < botCount; bi++)
 		{
 			int b = botList[bi];
-			if (g_bDoorClosingBot[b]) continue;
+			if (g_bDoorClosingBot[b] || g_bBotCatchingUp[b]) continue;
 			if (g_iCombatTargetKind[b] != TGT_NONE) continue;
+			int bLeader = g_iFormationLeader[b];
+			if (BotAI_IsAliveHuman(bLeader) && g_fFormLeaderSpeed[bLeader] >= 135.0)
+			{
+				float lPos[3];
+				GetClientAbsOrigin(bLeader, lPos);
+				if (GetVectorDistance(botListPos[bi], lPos) > 250.0) continue;
+			}
 
 			if (FloatAbs(botListPos[bi][2] - doorOrig[2]) > 64.0) continue;
 
-			float d = Saferoom_GetPhysicalDoorDistXY(botListPos[bi], doorOrig, doorCenter);
+			float d = Saferoom_GetPhysicalDoorDistXY(botListPos[bi], doorOrig, doorCenter, doorwayMid);
 			if (d > g_fDoorReachDist || d < 24.0) continue;
 
 			GetClientEyePosition(b, botEye);
-			if (!BotAI_HasWorldLOS(b, botEye, doorCenter)) continue;
+			float visLook[3];
+			if (!Saferoom_FindVisibleDoorPoint(b, botEye, ent, doorCenter, doorOrig, doorwayMid, visLook)) continue;
 
 			if (!Saferoom_IsSafeToCloseNormalDoor(doorwayMid, doorCenter, normXY, leafXY, halfW, hasNorm, botListPos[bi], 520.0, b))
 				continue;
 
-			Saferoom_AssignDoorTask(b, ent, false, botListPos[bi], doorCenter, now);
-			g_fDoorLastMoveCmd[b] = now;
+			Saferoom_AssignDoorTask(b, ent, false, botListPos[bi], visLook, now, true);
 			break;
 		}
 	}
@@ -783,7 +849,7 @@ Action Saferoom_Timer_CheckDoor(Handle timer)
 		if (!g_bDoorClosingBot[bot]) continue;
 
 		int door = EntRefToEntIndex(g_iDoorTargetRef[bot]);
-		bool valid = (door > MaxClients && IsValidEntity(door) && Saferoom_IsBotAvailableForDoor(bot));
+		bool valid = (door > MaxClients && IsValidEntity(door) && Saferoom_IsBotAvailableForDoor(bot, g_bDoorTargetIsSafe[bot]));
 		bool timedOut = false;
 		if (valid)
 		{
@@ -809,7 +875,7 @@ Action Saferoom_Timer_CheckDoor(Handle timer)
 
 		GetClientAbsOrigin(bot, botPos);
 		float reachLim = g_bDoorTargetIsSafe[bot] ? g_fDoorMaxDist : g_fDoorReachDist;
-		float distXY   = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, doorCenter);
+		float distXY   = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, doorCenter, doorwayMid);
 
 		if (distXY > reachLim)
 		{
@@ -835,7 +901,7 @@ Action Saferoom_Timer_CheckDoor(Handle timer)
 bool Saferoom_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angles[3])
 {
 	if (!g_bDoorClosingBot[client] || g_fDoorFaceStart[client] <= 0.0) return false;
-	if (!Saferoom_IsBotAvailableForDoor(client))
+	if (!Saferoom_IsBotAvailableForDoor(client, g_bDoorTargetIsSafe[client]))
 	{
 		Saferoom_ClearBot(client, false);
 		return false;
@@ -848,30 +914,34 @@ bool Saferoom_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angle
 		return false;
 	}
 
-	float botPos[3], botEye[3], doorOrig[3];
+	float botPos[3], botEye[3], doorOrig[3], doorCenter[3], doorwayMid[3], normXY[2], leafXY[2], halfW;
+	bool hasNorm;
 	GetClientAbsOrigin(client, botPos);
 	GetClientEyePosition(client, botEye);
-	GetEntPropVector(door, Prop_Send, "m_vecOrigin", doorOrig);
+	Saferoom_GetDoorGeometry(door, doorOrig, doorCenter, doorwayMid, normXY, leafXY, halfW, hasNorm);
 
 	// Hard anti-telekinesis physical guard right before closing!
 	float reachLim = (g_bDoorTargetIsSafe[client] ? g_fDoorMaxDist : g_fDoorReachDist) + 8.0;
-	float distXY   = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, g_fDoorLookPos[client]);
-	if (distXY > reachLim || FloatAbs(g_fDoorLookPos[client][2] - botPos[2]) > 85.0)
+	float distXY   = Saferoom_GetPhysicalDoorDistXY(botPos, doorOrig, doorCenter, doorwayMid);
+	if (distXY > reachLim || FloatAbs(doorCenter[2] - botPos[2]) > 85.0)
 	{
 		g_fDoorFaceStart[client] = 0.0;
 		return false;
 	}
-	if (!BotAI_HasWorldLOS(client, botEye, g_fDoorLookPos[client]))
+
+	float visLookPos[3];
+	if (!Saferoom_FindVisibleDoorPoint(client, botEye, door, doorCenter, doorOrig, doorwayMid, visLookPos))
 	{
 		// Avoid 0.35s BOT_CMD_RESET ping-pong when standing next to door with obstructed sightline
 		if (!g_bDoorTargetIsSafe[client]) Saferoom_MarkDoorBotClosed(door, 6.0);
 		Saferoom_ClearBot(client, true);
 		return false;
 	}
+	g_fDoorLookPos[client] = visLookPos;
 
 	// Smoothly look at the door before closing it
 	float lookAng[3];
-	BotAI_GetAimAngles(botEye, g_fDoorLookPos[client], lookAng);
+	BotAI_GetAimAngles(botEye, visLookPos, lookAng);
 
 	float yawDiff   = FloatAbs(BotAI_NormalizeAngle(lookAng[1] - angles[1]));
 	float pitchDiff = FloatAbs(BotAI_NormalizeAngle(lookAng[0] - angles[0]));
@@ -887,7 +957,7 @@ bool Saferoom_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angle
 	buttons &= ~(IN_ATTACK | IN_ATTACK2 | IN_JUMP);
 
 	float now = GetGameTime();
-	if ((now - g_fDoorFaceStart[client]) >= 0.16)
+	if ((now - g_fDoorFaceStart[client]) >= 0.14)
 	{
 		int st = HasEntProp(door, Prop_Send, "m_eDoorState") ? GetEntProp(door, Prop_Send, "m_eDoorState") : DOOR_STATE_CLOSED;
 		if (st == DOOR_STATE_OPEN || st == DOOR_STATE_OPENING)
@@ -904,9 +974,6 @@ bool Saferoom_OnPlayerRunCmd(int client, int &buttons, float vel[3], float angle
 			else
 			{
 				// Final safety check for normal doors right at close instant (never slam on a teammate!)
-				float doorCenter[3], doorwayMid[3], normXY[2], leafXY[2], halfW;
-				bool hasNorm;
-				Saferoom_GetDoorGeometry(door, doorOrig, doorCenter, doorwayMid, normXY, leafXY, halfW, hasNorm);
 				if (Saferoom_IsSafeToCloseNormalDoor(doorwayMid, doorCenter, normXY, leafXY, halfW, hasNorm, botPos, 480.0, client))
 				{
 					AcceptEntityInput(door, "Close", client, client);

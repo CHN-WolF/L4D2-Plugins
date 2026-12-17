@@ -15,10 +15,12 @@
 #include "bot_ai_suite/hazard.inc"
 #include "bot_ai_suite/saferoom.inc"
 #include "bot_ai_suite/safe_revive.inc"
+#include "bot_ai_suite/tactical_heal.inc"
 #include "bot_ai_suite/scavenge.inc"
 #include "bot_ai_suite/autotrigger.inc"
 #include "bot_ai_suite/witch.inc"
-#include "bot_ai_suite/formation.inc"
+#include "bot_ai_suite/jump_assist.inc"
+#include "bot_ai_suite/squad_assist.inc"
 #include "bot_ai_suite/combat.inc"
 #include "bot_ai_suite/horde_tactics.inc"
 
@@ -31,7 +33,7 @@ public Plugin myinfo =
 {
 	name        = "[L4D2] Survivor Bot AI Suite (All-in-One)",
 	author      = "Antigravity",
-	description = "Unified 10-in-1 Survivor Bot AI suite: human-like real-vision combat, riot flank, staggered reload & 7-tier cover, tactical horde room/corner defense & predictive grenades, Witch stealth/crowning, saferoom radio fix, unlimited reserve ammo, keep primary, fair per-human splitting, 3 persistent formations, SI voice callouts, pin rescue, walk-to-pickup items, auto-trigger, saferoom auto-close, spit/fire avoidance, and safe revive.",
+	description = "Unified Survivor Bot AI suite: human-like real-vision hitbox combat, recoil control & Tank kite, Charger dodge, riot flank, staggered reload & 7-tier cover, tactical horde rear-guard defense & live ballistic grenades, proactive temp-HP/upcoming-Tank medkit & anti-limp pills/adrenaline, smart human-shortcut & obstacle vault jumping, anti-ledge-fall guard, fast run-and-gun catch-up, Witch stealth/shotgun-crown/sniper-headshot, saferoom radio fix, unlimited reserve ammo, M60 no-drop, keep primary, SI voice/marking, gun-first pin rescue, ladder queue, T3/ammo walk-to-pickup, auto-trigger, physical door closing, spit/fire avoidance, and safe revive.",
 	version     = SUITE_VERSION,
 	url         = ""
 };
@@ -93,10 +95,12 @@ public void OnPluginStart()
 	Hazard_Init();
 	Saferoom_Init();
 	SafeRevive_Init();
+	Heal_Init();
 	Scavenge_Init();
 	Trigger_Init();
 	Witch_Init();
-	Formation_Init();
+	Jump_Init();
+	Squad_Init();
 	Combat_Init();
 	Horde_Init();
 
@@ -116,7 +120,9 @@ public void OnPluginStart()
 	HookEvent("player_team", Suite_Event_PlayerTeam, EventHookMode_Post);
 	HookEvent("player_bot_replace", Suite_Event_BotReplace, EventHookMode_Post);
 	HookEvent("create_panic_event", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
-	HookEventEx("finale_start", Suite_Event_PanicEvent, EventHookMode_PostNoCopy);
+	HookEventEx("finale_start", Suite_Event_FinaleStart, EventHookMode_PostNoCopy);
+	HookEventEx("finale_radio_start", Suite_Event_FinaleStart, EventHookMode_PostNoCopy);
+	HookEventEx("gauntlet_finale_start", Suite_Event_FinaleStart, EventHookMode_PostNoCopy);
 	HookEvent("weapon_fire", Suite_Event_WeaponFire, EventHookMode_Post);
 	HookEvent("tank_spawn", Suite_Event_TankSpawn, EventHookMode_PostNoCopy);
 	HookEvent("tank_killed", Suite_Event_TankKilled, EventHookMode_PostNoCopy);
@@ -132,15 +138,16 @@ public void OnPluginStart()
 		}
 	}
 
-	Formation_CacheLadders();
+	Squad_CacheLadders();
 	Saferoom_StartTimer();
+	Heal_StartTimer();
 	Scavenge_StartTimers();
 	Trigger_StartTimers();
 	Witch_StartTimer();
-	Formation_StartTimers();
+	Jump_StartTimer();
+	Squad_StartTimers();
 	Combat_StartTimer();
 	Horde_StartTimer();
-	Formation_Rebalance();
 }
 
 public void OnPluginEnd()
@@ -148,10 +155,12 @@ public void OnPluginEnd()
 	Hazard_ResetAll(true);
 	Hazard_Shutdown();
 	Saferoom_ResetState(true);
+	Heal_ResetAll(true);
 	Scavenge_ResetAll(true);
 	Trigger_ResetAll(true);
 	Witch_ResetAll(true);
-	Formation_ResetAll(true);
+	Jump_ResetAll(true);
+	Squad_ResetAll(true);
 	Combat_ResetAll();
 	Horde_ResetAll(true);
 }
@@ -160,20 +169,24 @@ public void OnMapStart()
 {
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
+	g_bFinaleActive          = false;
 	g_fPostTriggerAlertUntil = 0.0;
 	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
 	SafeRevive_ResetAll();
+	Heal_ResetAll(false);
+	Heal_StartTimer();
 	Scavenge_OnMapStart();
 	Trigger_OnMapStart();
 	Witch_ResetAll(false);
 	Witch_StartTimer();
-	Formation_OnMapStart();
-	Formation_ResetAll(false);
-	Formation_CacheLadders();
-	Formation_StartTimers();
+	Jump_ResetAll(false);
+	Jump_StartTimer();
+	Squad_ResetAll(false);
+	Squad_CacheLadders();
+	Squad_StartTimers();
 	Combat_ResetAll();
 	Combat_StartTimer();
 	Horde_ResetAll(false);
@@ -182,17 +195,22 @@ public void OnMapStart()
 
 public void OnMapEnd()
 {
+	g_bFinaleActive = false;
 	BotAI_ResetHazardCache();
 	Hazard_ResetAll(false);
 	Saferoom_StopTimer();
+	Heal_ResetAll(false);
+	Heal_StopTimer();
 	Scavenge_ResetAll(false);
 	Scavenge_StopTimers();
 	Trigger_ResetAll(false);
 	Trigger_StopTimers();
 	Witch_ResetAll(false);
 	Witch_StopTimer();
-	Formation_ResetAll(false);
-	Formation_StopTimers();
+	Jump_ResetAll(false);
+	Jump_StopTimer();
+	Squad_ResetAll(false);
+	Squad_StopTimers();
 	Combat_ResetAll();
 	Combat_StopTimer();
 	Horde_ResetAll(false);
@@ -217,10 +235,12 @@ void Suite_RefreshAllCvars()
 	Hazard_RefreshCvars();
 	Saferoom_RefreshCvars();
 	SafeRevive_RefreshCvars();
+	Heal_RefreshCvars();
 	Scavenge_RefreshCvars();
 	Trigger_RefreshCvars();
 	Witch_RefreshCvars();
-	Formation_OnConfigsExecuted();
+	Jump_RefreshCvars();
+	Squad_RefreshCvars();
 	Combat_RefreshCvars();
 	Horde_RefreshCvars();
 }
@@ -229,20 +249,22 @@ void Suite_Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
 	g_iRoundTankSpawnedCount = 0;
 	g_iRoundTankKilledCount  = 0;
+	g_bFinaleActive          = false;
 	g_fPostTriggerAlertUntil = 0.0;
 	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundStart();
 	SafeRevive_ResetAll();
+	Heal_ResetAll(false);
 	Scavenge_ResetAll(false);
 	Trigger_OnRoundStart();
 	Witch_ResetAll(false);
-	Formation_ResetAll(false);
-	Formation_CacheLadders();
+	Jump_ResetAll(false);
+	Squad_ResetAll(false);
+	Squad_CacheLadders();
 	Combat_ResetAll();
 	Horde_ResetAll(false);
-	if (g_bFormEnable) Formation_Rebalance();
 }
 
 void Suite_Event_TankSpawn(Event event, const char[] name, bool dontBroadcast)
@@ -368,6 +390,14 @@ void Suite_Event_PanicEvent(Event event, const char[] name, bool dontBroadcast)
 	Horde_NotifyHorde(22.0);
 }
 
+void Suite_Event_FinaleStart(Event event, const char[] name, bool dontBroadcast)
+{
+	g_bFinaleActive = true;
+	float now = GetGameTime();
+	if (now + 35.0 > g_fPostTriggerAlertUntil) g_fPostTriggerAlertUntil = now + 35.0;
+	Horde_NotifyHorde(22.0);
+}
+
 void Suite_Event_Biled(Event event, const char[] name, bool dontBroadcast)
 {
 	int client = GetClientOfUserId(event.GetInt("userid"));
@@ -397,18 +427,20 @@ void Suite_ResetClientAll(int client, bool isDisconnect)
 	Hazard_ClearClient(client, false);
 	Saferoom_ClearBot(client, false);
 	SafeRevive_ClearClient(client);
+	Heal_ClearBot(client, false);
 	Scavenge_ClearBot(client, false);
 	Scavenge_ClearBL(client);
 	Trigger_ClearBot(client, false);
 	Trigger_ClearBL(client);
 	Witch_ClearClient(client);
+	Jump_ClearBot(client, false);
 	if (isDisconnect)
 	{
-		Formation_OnClientDisconnect(client);
+		Squad_OnClientDisconnect(client);
 	}
 	else
 	{
-		Formation_ClearClient(client);
+		Squad_ClearClient(client);
 	}
 	Combat_ClearBot(client);
 	Horde_ClearBot(client, false);
@@ -444,16 +476,19 @@ void Suite_Event_BotReplace(Event event, const char[] name, bool dontBroadcast)
 
 void Suite_Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 {
+	g_bFinaleActive          = false;
 	g_fPostTriggerAlertUntil = 0.0;
 	BotAI_ResetHazardCache();
 	Suite_ClearAllBile();
 	Hazard_ResetAll(false);
 	Saferoom_OnRoundEnd();
 	SafeRevive_ResetAll();
+	Heal_ResetAll(false);
 	Scavenge_ResetAll(false);
 	Trigger_ResetAll(false);
 	Witch_ResetAll(false);
-	Formation_ResetAll(false);
+	Jump_ResetAll(false);
+	Squad_ResetAll(false);
 	Combat_ResetAll();
 	Horde_ResetAll(false);
 }
@@ -482,10 +517,11 @@ void Suite_OnTakeDamagePost(int victim, int attacker, int inflictor, float damag
 
 	Hazard_OnTakeDamagePost(victim, inflictor, damage);
 	Saferoom_OnTakeDamagePost(victim, damage);
+	Heal_OnTakeDamagePost(victim, damage);
 	Scavenge_OnTakeDamagePost(victim, damage);
 	Trigger_OnTakeDamagePost(victim, damage);
 	Witch_OnTakeDamagePost(victim, damage);
-	Formation_OnTakeDamagePost(victim, damage);
+	Squad_OnTakeDamagePost(victim, damage);
 	Combat_OnTakeDamagePost(victim, attacker, damage);
 }
 
@@ -517,15 +553,16 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 			{
 				g_fHumanLastSneak[client] = now;
 			}
-			if (g_bFormEnable && g_bFormLadderQueue && GetEntityMoveType(client) == MOVETYPE_LADDER && now >= g_fLadderNextRecord[client])
+			if (g_bSquadLadderQueue && GetEntityMoveType(client) == MOVETYPE_LADDER && now >= g_fLadderNextRecord[client])
 			{
 				g_fLadderNextRecord[client] = now + 0.20;
 				float hPos[3];
 				GetClientAbsOrigin(client, hPos);
 				g_fHumanLastLadderPos[client]  = hPos;
 				g_fHumanLastLadderTime[client] = now;
-				Formation_RecordObservedLadder(hPos, now);
+				Squad_RecordObservedLadder(hPos, now);
 			}
+			Jump_OnHumanRunCmd(client, buttons, now);
 		}
 		return Plugin_Continue;
 	}
@@ -537,6 +574,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 	g_bCombatKitingTank[client]    = false;
 	g_bCombatChargingDodge[client] = false;
 	g_bCombatSteadyStance[client]  = false;
+	g_bBotDirectStrafe[client]     = false;
 
 	// Priority 1: Actively holding +USE on a map button / timed switch / finale radio
 	if (Trigger_OnPlayerRunCmd(client, buttons, vel, angles))
@@ -556,16 +594,29 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 		return Plugin_Changed;
 	}
 
+	// Priority 1.4: Tactical self-healing (Medkit returns exclusively; mobile Pills/Adrenaline injects IN_ATTACK & lets movement run!)
+	bool changed = false;
+	bool healExclusive = false;
+	if (Heal_OnPlayerRunCmd(client, buttons, vel, angles, weapon, healExclusive))
+	{
+		if (healExclusive) return Plugin_Changed;
+		changed = true;
+	}
+
 	// Priority 1.5: Active predictive ballistic grenade throw during horde / trapped teammate / Tank Molotov
 	if (Horde_OnPlayerRunCmd_Throw(client, buttons, vel, angles))
 	{
 		return Plugin_Changed;
 	}
 
-	bool changed = false;
-
 	// Priority 2: Human-like real-vision combat, shove, Riot flank, staggered reload & 7-tier teammate cover
 	if (Combat_OnPlayerRunCmd(client, buttons, vel, angles))
+	{
+		changed = true;
+	}
+
+	// Priority 2.2: Smart human-shortcut & low-obstacle crouch-jump vaulting (runs after combat aim so bots can shoot mid-vault!)
+	if (Jump_OnPlayerRunCmd(client, buttons, vel, angles))
 	{
 		changed = true;
 	}
@@ -576,8 +627,8 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 		changed = true;
 	}
 
-	// Priority 3: Combat-safe formation strafing (open-ground defense) & calm out-of-combat sector overwatch
-	if (Formation_OnPlayerRunCmd(client, buttons, vel, angles))
+	// Priority 3: Ladder climbing queue / rim exit clearance & ending-saferoom single-door yield
+	if (Squad_OnPlayerRunCmd(client, buttons, vel, angles))
 	{
 		changed = true;
 	}
@@ -590,6 +641,12 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 
 	// Priority 4 (Final Movement Safety Guard): Never step into or cross a human player's gun line!
 	if (BotAI_ApplyHumanFireLineAvoidance(client, buttons, vel, angles))
+	{
+		changed = true;
+	}
+
+	// Priority 4.5 (Final Anti-Ledge-Fall Safety Guard): Never walk or blindly jump off rooftop parapets / cliffs into ledge-hang!
+	if (BotAI_ApplyLedgeFallGuard(client, buttons, vel, angles))
 	{
 		changed = true;
 	}

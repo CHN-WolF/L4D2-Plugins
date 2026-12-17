@@ -2,7 +2,7 @@
 // L4D2 Bot AI Suite - Shared Constants, Cross-Module State & Utility Helpers
 // ====================================================================================================
 
-#define SUITE_VERSION  "1.9.1"
+#define SUITE_VERSION  "1.10.0"
 #define SUITE_CFG_NAME "l4d2_bot_ai_suite"
 #define SUITE_CFG_PATH "cfg/sourcemod/l4d2_bot_ai_suite.cfg"
 #define SUITE_GAMEDATA "l4d2_bot_ai_suite"
@@ -53,7 +53,9 @@ native bool L4D2_ItemHint_MarkSpot(int client, const float pos[3]);
 #define MOD_REVIVE      11
 #define MOD_SCAVENGE    12
 #define MOD_HORDE_HOLD  13
-#define MOD_FORMATION   14
+#define MOD_SQUAD       14
+#define MOD_HEAL        15
+#define MOD_JUMP        16
 
 // Shared cross-module runtime states (zero native overhead!)
 bool g_bHazardEscaping[MAXPLAYERS + 1];
@@ -72,6 +74,8 @@ bool g_bCombatSteadyStance[MAXPLAYERS + 1];
 bool g_bPlayerBiled[MAXPLAYERS + 1];
 float g_fBotReloadClaimUntil[MAXPLAYERS + 1];
 bool g_bHordeActive = false;
+bool g_bHordeRearGuard = true;
+bool g_bFinaleActive = false;
 float g_fPostTriggerAlertUntil = 0.0;
 bool g_bHordeThrowing[MAXPLAYERS + 1];
 bool g_bHordeHoldBot[MAXPLAYERS + 1];
@@ -86,10 +90,26 @@ bool g_bReviveGoing[MAXPLAYERS + 1];
 bool g_bWitchStealth[MAXPLAYERS + 1];
 bool g_bWitchCrowning[MAXPLAYERS + 1];
 bool g_bDoorClosingBot[MAXPLAYERS + 1];
+bool g_bBotHealing[MAXPLAYERS + 1];
+bool g_bBotHealChanneled[MAXPLAYERS + 1];
+int  g_iBotHealWpnRef[MAXPLAYERS + 1];
+bool g_bBotJumping[MAXPLAYERS + 1];
+bool g_bBotCatchingUp[MAXPLAYERS + 1];
+bool g_bBotDirectStrafe[MAXPLAYERS + 1];
+float g_fFormLeaderSpeed[MAXPLAYERS + 1];
+float g_fFormLeaderVel[MAXPLAYERS + 1][3];
 bool g_bItemHintMarkInfectedOk = false;
 bool g_bItemHintMarkSpotOk = false;
 int  g_iRoundTankSpawnedCount = 0;
 int  g_iRoundTankKilledCount  = 0;
+
+// Short-TTL anti-ledge-fall guard cache per bot (zero cost on calm standing bots!)
+float     g_fLedgeNextTrace[MAXPLAYERS + 1];
+bool      g_bLedgeLastAction[MAXPLAYERS + 1];
+float     g_fLedgeLastWorldVel[MAXPLAYERS + 1][2];
+bool      g_bLedgeLastBrake[MAXPLAYERS + 1];
+bool      g_bLedgeLastBlockJump[MAXPLAYERS + 1];
+ArrayList g_hLedgeLadderTmp = null;
 
 // Unified active fire (inferno) + acid (insect_swarm) spread-point cache (shared by hazard, safe_revive, combat, witch, horde_tactics)
 #define BOTAI_MAX_HAZARD_PTS 96
@@ -140,6 +160,16 @@ stock void BotAI_ClearSharedClientState(int client)
 	g_bWitchStealth[client]           = false;
 	g_bWitchCrowning[client]          = false;
 	g_bDoorClosingBot[client]         = false;
+	g_bBotHealing[client]             = false;
+	g_bBotHealChanneled[client]       = false;
+	g_iBotHealWpnRef[client]          = INVALID_ENT_REFERENCE;
+	g_bBotJumping[client]             = false;
+	g_bBotCatchingUp[client]          = false;
+	g_bBotDirectStrafe[client]        = false;
+	g_fFormLeaderSpeed[client]        = 0.0;
+	g_fFormLeaderVel[client][0]       = 0.0;
+	g_fFormLeaderVel[client][1]       = 0.0;
+	g_fFormLeaderVel[client][2]       = 0.0;
 	g_fBotNearestCommonDistSqr[client]= 99999999.0;
 	g_fBotNearestCommonTime[client]   = 0.0;
 	g_bCachedEndSafe[client]          = false;
@@ -151,6 +181,12 @@ stock void BotAI_ClearSharedClientState(int client)
 	g_fFireLineLastWorldVel[client][0]= 0.0;
 	g_fFireLineLastWorldVel[client][1]= 0.0;
 	g_bFireLineLastDuck[client]       = false;
+	g_fLedgeNextTrace[client]         = 0.0;
+	g_bLedgeLastAction[client]        = false;
+	g_fLedgeLastWorldVel[client][0]   = 0.0;
+	g_fLedgeLastWorldVel[client][1]   = 0.0;
+	g_bLedgeLastBrake[client]         = false;
+	g_bLedgeLastBlockJump[client]     = false;
 }
 
 stock void BotAI_ResetHazardCache()
@@ -412,29 +448,101 @@ stock bool BotAI_TraceWalkStep(int ignoreEnt, const float startPos[3], const flo
 	return !hit;
 }
 
-// Verifies continuous solid ground along path INCLUDING endpoint t = 1.0 (rejects manholes/balcony/roof drops)
+// Checks whether a world point sits strictly INSIDE a valid, walkable survivor NavArea
+// (rejects rooftop parapet tops, skinny guard rails, balcony rims, NAV_BASE_CLIFF, and empty air outside roofs!).
+stock bool BotAI_IsPointOnWalkableNav(const float pos[3], float maxZDiff = 42.0, float padXY = 4.0, bool rejectCliff = true)
+{
+	float p[3];
+	p = pos;
+
+	Address area = L4D_GetNearestNavArea(p, 72.0, false, false, false, TEAM_SURVIVOR);
+	if (area == Address_Null) return false;
+	if (L4D_NavArea_IsBlocked(area, TEAM_SURVIVOR, false)) return false;
+
+	int flags = L4D_GetNavArea_AttributeFlags(area);
+	if ((flags & (NAV_BASE_OUTSIDE_WORLD | NAV_BASE_PLAYERCLIP | NAV_BASE_OBSTACLE_TOP)) != 0)
+	{
+		return false;
+	}
+	if (rejectCliff && (flags & NAV_BASE_CLIFF) != 0)
+	{
+		return false;
+	}
+
+	float nw[3], se[3];
+	L4D_NavArea_GetCorner(area, NORTH_WEST, nw);
+	L4D_NavArea_GetCorner(area, SOUTH_EAST, se);
+	float minX = (nw[0] < se[0]) ? nw[0] : se[0];
+	float maxX = (nw[0] > se[0]) ? nw[0] : se[0];
+	float minY = (nw[1] < se[1]) ? nw[1] : se[1];
+	float maxY = (nw[1] > se[1]) ? nw[1] : se[1];
+
+	if (p[0] < (minX - padXY) || p[0] > (maxX + padXY) || p[1] < (minY - padXY) || p[1] > (maxY + padXY))
+	{
+		return false;
+	}
+
+	float navZ = L4D_NavArea_GetZ(area, p);
+	return (FloatAbs(navZ - p[2]) <= maxZDiff);
+}
+
+// Probes downward at (origin + dir * probeDist) to detect sheer ledge/cliff drop-offs (or non-NavMesh parapet rims).
+stock bool BotAI_HasLedgeDropAhead(int ignoreEnt, const float origin[3], float dirX, float dirY, float probeDist, float maxDrop = 60.0, bool requireNav = false)
+{
+	float flS[3], flE[3];
+	flS[0] = origin[0] + dirX * probeDist;
+	flS[1] = origin[1] + dirY * probeDist;
+	flS[2] = origin[2] + 22.0;
+	flE[0] = flS[0];
+	flE[1] = flS[1];
+	flE[2] = origin[2] - maxDrop;
+
+	TR_TraceRayFilter(flS, flE, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, ignoreEnt);
+	if (!TR_DidHit()) return true;
+
+	if (requireNav)
+	{
+		float hitPt[3];
+		TR_GetEndPosition(hitPt);
+		if (!BotAI_IsPointOnWalkableNav(hitPt, 40.0, 8.0, false))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// Verifies continuous solid ground along path INCLUDING endpoint t = 1.0 (rejects manholes/balcony/roof drops & parapet rims!)
 stock bool BotAI_HasWalkableGroundAlong(int ignoreEnt, const float startPos[3], const float endPos[3])
 {
 	float distXY = BotAI_GetDistXY(startPos, endPos);
-	int samples = RoundToCeil(distXY / 72.0);
+	int samples = RoundToCeil(distXY / 40.0);
 	if (samples < 1) samples = 1;
-	else if (samples > 5) samples = 5;
+	else if (samples > 8) samples = 8;
 
-	float probeStart[3], probeEnd[3];
+	float probeStart[3], probeEnd[3], hitPt[3];
 	for (int s = 1; s <= samples; s++)
 	{
 		float t = float(s) / float(samples); // Includes endpoint t = 1.0!
 		probeStart[0] = startPos[0] + (endPos[0] - startPos[0]) * t;
 		probeStart[1] = startPos[1] + (endPos[1] - startPos[1]) * t;
-		probeStart[2] = startPos[2] + (endPos[2] - startPos[2]) * t + 26.0;
+		probeStart[2] = startPos[2] + (endPos[2] - startPos[2]) * t + 24.0;
 		probeEnd[0]   = probeStart[0];
 		probeEnd[1]   = probeStart[1];
-		probeEnd[2]   = probeStart[2] - 78.0; // Allow normal stairs/curbs, reject manholes/balcony drops
+		probeEnd[2]   = probeStart[2] - 80.0; // 24u up - 80u = -56u max drop: allows stairs/curbs, rejects rooftop/balcony drops
 
 		TR_TraceRayFilter(probeStart, probeEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, ignoreEnt);
 		if (!TR_DidHit())
 		{
 			return false;
+		}
+		if (s == samples)
+		{
+			TR_GetEndPosition(hitPt);
+			if (!BotAI_IsPointOnWalkableNav(hitPt, 44.0, 10.0, false))
+			{
+				return false;
+			}
 		}
 	}
 	return true;
@@ -497,6 +605,97 @@ stock bool BotAI_IsPosInEndSafeOrEscape(const float pos[3])
 	return BotAI_IsPosInRescueVehicle(p);
 }
 
+// Temporary single-threaded trace context for BotAI_TraceFilter_HitTarget
+int g_iBotAITraceIgnoreBot = 0;
+int g_iBotAITraceTargetEnt = -1;
+
+// Hitbox-inclusive trace filter: hits world, solid props/doors/vehicles, AND targetEnt's real animated studio hitboxes,
+// while ignoring self, other players, other infected, witch, tank_rock & dropped weapons.
+public bool BotAI_TraceFilter_HitTarget(int entity, int contentsMask, any data)
+{
+	if (entity == 0) return true;
+	if (entity == g_iBotAITraceIgnoreBot) return false;
+	if (entity == g_iBotAITraceTargetEnt) return true;
+	if (entity > 0 && entity <= MaxClients) return false;
+
+	char cls[32];
+	if (GetEntityClassname(entity, cls, sizeof(cls)))
+	{
+		if (strcmp(cls, "infected") == 0
+			|| strcmp(cls, "witch") == 0
+			|| strcmp(cls, "tank_rock") == 0
+			|| strncmp(cls, "weapon_", 7) == 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+stock bool BotAI_GetEntityOriginSafe(int ent, float outOrig[3])
+{
+	if (ent <= 0 || !IsValidEntity(ent)) return false;
+	if (ent <= MaxClients)
+	{
+		if (!IsClientInGame(ent) || !IsPlayerAlive(ent)) return false;
+		GetClientAbsOrigin(ent, outOrig);
+		return true;
+	}
+	if (!HasEntProp(ent, Prop_Send, "m_vecOrigin")) return false;
+	GetEntPropVector(ent, Prop_Send, "m_vecOrigin", outOrig);
+	return true;
+}
+
+// Verifies that a bullet ray from botEye through candPos (+64u beyond) ACTUALLY collides with targetEnt's live animated
+// studio hitbox (MASK_SHOT / CONTENTS_HITBOX) with zero opaque visual obstructions! Prevents shooting empty air above
+// sitting, crouching, kneeling, lying, crawling, leaning, or stumbling infected.
+stock bool BotAI_TraceHitboxAt(int bot, const float botEye[3], int targetEnt, const float candPos[3], float outHitPos[3])
+{
+	float dx = candPos[0] - botEye[0];
+	float dy = candPos[1] - botEye[1];
+	float dz = candPos[2] - botEye[2];
+	float len = SquareRoot(dx * dx + dy * dy + dz * dz);
+	if (len < 0.5)
+	{
+		outHitPos = candPos;
+		return true;
+	}
+
+	float ext = len + 64.0;
+	float rayEnd[3];
+	rayEnd[0] = botEye[0] + (dx / len) * ext;
+	rayEnd[1] = botEye[1] + (dy / len) * ext;
+	rayEnd[2] = botEye[2] + (dz / len) * ext;
+
+	g_iBotAITraceIgnoreBot = bot;
+	g_iBotAITraceTargetEnt = targetEnt;
+	TR_TraceRayFilter(botEye, rayEnd, MASK_SHOT, RayType_EndPoint, BotAI_TraceFilter_HitTarget, 0);
+	if (!TR_DidHit() || TR_GetEntityIndex() != targetEnt)
+	{
+		return false;
+	}
+
+	float hitPt[3];
+	if (TR_GetFraction() > 0.001)
+	{
+		TR_GetEndPosition(hitPt);
+	}
+	else
+	{
+		hitPt = candPos;
+	}
+
+	// Verify no opaque visual blocker (non-shot brush/wall/door) hides the hitbox entry point
+	TR_TraceRayFilter(botEye, hitPt, MASK_VISIBLE, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+	if (TR_DidHit() && TR_GetEntityIndex() != targetEnt)
+	{
+		return false;
+	}
+
+	outHitPos = hitPt;
+	return true;
+}
+
 // Strict human line-of-sight check: blocks on world brushes, closed doors, vehicles, solid props, crates & obstacles (NO wallhack/pre-lock!)
 stock bool BotAI_HasSightLOS(int bot, const float startPos[3], const float endPos[3], int targetEnt)
 {
@@ -518,8 +717,9 @@ stock bool BotAI_HasSightLOS(int bot, const float startPos[3], const float endPo
 	return true;
 }
 
-// Checks chest first, then head (for enemies peeking over low cover), returning the exact visible aim point & whether head was used!
-stock bool BotAI_GetVisibleAimPointEx(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3], bool &outUsedHead)
+// Probes targetEnt's REAL live animated hitbox across standing, sitting/crouching, peeking-head, lying/crawling,
+// and forward/backward-leaning poses so bullets NEVER sail over sitting/crawling zombies or hit cover!
+stock bool BotAI_GetVisibleAimPointEx(int bot, const float botEye[3], int targetEnt, int kind, float outAimPos[3], bool &outUsedHead, bool hasHint = false, const float hintPos[3] = NULL_VECTOR)
 {
 	outUsedHead = false;
 	float chestPos[3];
@@ -528,21 +728,146 @@ stock bool BotAI_GetVisibleAimPointEx(int bot, const float botEye[3], int target
 		return false;
 	}
 
-	if (BotAI_HasSightLOS(bot, botEye, chestPos, targetEnt))
+	// Fast-moving small Tank rock projectile: use standard LOS at predicted center
+	if (kind == TGT_ROCK)
 	{
-		outAimPos = chestPos;
+		if (BotAI_HasSightLOS(bot, botEye, chestPos, targetEnt))
+		{
+			outAimPos = chestPos;
+			return true;
+		}
+		return false;
+	}
+
+	// Probe 1: Standard standing/upright chest (hits ~90% of targets in 1 trace!)
+	if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, chestPos, outAimPos))
+	{
 		return true;
 	}
 
-	// Try head/upper point for targets peeking over low barricades/vehicles/windows or riding Jockeys
-	if (kind != TGT_ROCK)
+	// Probe 1.5: Reuse previously verified live hitbox offset (keeps sitting/crawling/leaning targets at 2 traces!)
+	if (hasHint && BotAI_TraceHitboxAt(bot, botEye, targetEnt, hintPos, outAimPos))
 	{
-		float headPos[3];
-		if (BotAI_GetEntityHeadPoint(targetEnt, kind, headPos) && BotAI_HasSightLOS(bot, botEye, headPos, targetEnt))
+		return true;
+	}
+
+	float orig[3];
+	if (!BotAI_GetEntityOriginSafe(targetEnt, orig))
+	{
+		return false;
+	}
+
+	// Common Infected: cover sitting/kneeling/eating (+24u), peeking head (+57u), lying/crawling (+12u),
+	// animation-shifted forward/backward leaning poses, and engine WorldSpaceCenter!
+	if (kind == TGT_COMMON || kind == TGT_CLOSE_CI || kind == TGT_COVER_CI || kind == TGT_RIOT_FLANK)
+	{
+		float cand[3];
+
+		// Probe 2: Sitting / crouching / hunched on floor (~18..30u high)
+		cand[0] = orig[0]; cand[1] = orig[1]; cand[2] = orig[2] + 24.0;
+		if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, cand, outAimPos))
 		{
-			outAimPos   = headPos;
+			return true;
+		}
+
+		// Probe 3: Head peeking over low barricade / vehicle / railing
+		float headPos[3];
+		if (BotAI_GetEntityHeadPoint(targetEnt, kind, headPos) && BotAI_TraceHitboxAt(bot, botEye, targetEnt, headPos, outAimPos))
+		{
 			outUsedHead = true;
 			return true;
+		}
+
+		// Probe 4: Lying / crawling / knocked-down torso near floor
+		cand[0] = orig[0]; cand[1] = orig[1]; cand[2] = orig[2] + 12.0;
+		if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, cand, outAimPos))
+		{
+			return true;
+		}
+
+		// Probe 5~7: Ambient sitting/leaning/eating/lying animations often displace torso 14~18u along m_angRotation!
+		if (HasEntProp(targetEnt, Prop_Send, "m_angRotation"))
+		{
+			float entAng[3], fwd[3];
+			GetEntPropVector(targetEnt, Prop_Send, "m_angRotation", entAng);
+			entAng[0] = 0.0; entAng[2] = 0.0;
+			GetAngleVectors(entAng, fwd, NULL_VECTOR, NULL_VECTOR);
+
+			cand[0] = orig[0] + fwd[0] * 16.0;
+			cand[1] = orig[1] + fwd[1] * 16.0;
+			cand[2] = orig[2] + 20.0;
+			if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, cand, outAimPos))
+			{
+				return true;
+			}
+
+			cand[0] = orig[0] + fwd[0] * 18.0;
+			cand[1] = orig[1] + fwd[1] * 18.0;
+			cand[2] = orig[2] + 10.0;
+			if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, cand, outAimPos))
+			{
+				return true;
+			}
+
+			cand[0] = orig[0] - fwd[0] * 14.0;
+			cand[1] = orig[1] - fwd[1] * 14.0;
+			cand[2] = orig[2] + 20.0;
+			if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, cand, outAimPos))
+			{
+				return true;
+			}
+		}
+
+		// Probe 8: Engine's own computed WorldSpaceCenter (catches climbing / mantling / exotic poses)
+		float wsc[3];
+		L4D_GetEntityWorldSpaceCenter(targetEnt, wsc);
+		if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, wsc, outAimPos))
+		{
+			return true;
+		}
+
+		return false;
+	}
+
+	// Witch & Special Infected: verify head, crouched/sitting torso, WorldSpaceCenter & prone body
+	float headPos[3];
+	if (BotAI_GetEntityHeadPoint(targetEnt, kind, headPos) && BotAI_TraceHitboxAt(bot, botEye, targetEnt, headPos, outAimPos))
+	{
+		outUsedHead = true;
+		return true;
+	}
+
+	float lowCand[3];
+	lowCand[0] = orig[0]; lowCand[1] = orig[1]; lowCand[2] = orig[2] + ((kind == TGT_WITCH) ? 20.0 : 24.0);
+	if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, lowCand, outAimPos))
+	{
+		return true;
+	}
+
+	float wsc[3];
+	L4D_GetEntityWorldSpaceCenter(targetEnt, wsc);
+	if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, wsc, outAimPos))
+	{
+		return true;
+	}
+
+	if (targetEnt >= 1 && targetEnt <= MaxClients)
+	{
+		lowCand[2] = orig[2] + 12.0;
+		if (BotAI_TraceHitboxAt(bot, botEye, targetEnt, lowCand, outAimPos))
+		{
+			return true;
+		}
+
+		// Safe fallback for a riding Jockey on servers whose Jockey hitbox lags behind victim head
+		if (GetClientTeam(targetEnt) == TEAM_INFECTED && GetEntProp(targetEnt, Prop_Send, "m_zombieClass") == ZOMBIE_JOCKEY
+			&& GetEntPropEnt(targetEnt, Prop_Send, "m_jockeyVictim") > 0)
+		{
+			if (BotAI_HasSightLOS(bot, botEye, chestPos, targetEnt))
+			{
+				outAimPos = chestPos;
+				return true;
+			}
 		}
 	}
 
@@ -943,6 +1268,8 @@ stock bool BotAI_HasOtherMoveOwner(int bot, int excludeMod = MOD_NONE)
 	if (excludeMod != MOD_REVIVE      && g_bReviveGoing[bot])         return true;
 	if (excludeMod != MOD_SCAVENGE    && g_bScavengeActive[bot])      return true;
 	if (excludeMod != MOD_HORDE_HOLD  && g_bHordeHoldBot[bot])        return true;
+	if (excludeMod != MOD_HEAL        && g_bBotHealChanneled[bot])    return true;
+	if (excludeMod != MOD_JUMP        && g_bBotJumping[bot])          return true;
 	return false;
 }
 
@@ -958,12 +1285,12 @@ stock void BotAI_SafeResetBotMove(int bot, int selfMod = MOD_NONE)
 
 stock bool BotAI_IsHigherPriorityThanScavenge(int bot)
 {
-	return (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot]);
+	return (g_bHazardEscaping[bot] || g_bFormationRescuing[bot] || g_bTriggerActive[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bReviveGoing[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot]);
 }
 
-stock bool BotAI_IsHigherPriorityThanFormation(int bot)
+stock bool BotAI_IsHigherPriorityThanSquad(int bot)
 {
-	return (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bScavengeActive[bot] || g_bHordeHoldBot[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bWitchCrowning[bot] || g_bReviveGoing[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot]);
+	return (g_bHazardEscaping[bot] || g_bTriggerActive[bot] || g_bScavengeActive[bot] || g_bHordeHoldBot[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot] || g_bWitchCrowning[bot] || g_bReviveGoing[bot] || g_bLadderWaiting[bot] || g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot]);
 }
 
 // ====================================================================================================
@@ -1038,10 +1365,23 @@ stock bool BotAI_ProjectOntoHumanAim(int human, const float pt[3], float &outAlo
 	return BotAI_ProjectPointOnFrame(pt, hEye, outFwdXY, outRightXY, slopeZ, outAlong, outLat);
 }
 
-// Checks whether a target point lands inside a specific human's current firing corridor
+// Checks whether a target point lands inside a specific human's (or ANY alive human's if human == 0) current firing corridor
 stock bool BotAI_IsPointInHumanFireLine(int human, const float pt[3], float halfWidth = 48.0, float maxDist = 300.0, bool useCache = false)
 {
 	if (!g_bAvoidFireline) return false;
+
+	if (human == 0)
+	{
+		for (int h = 1; h <= MaxClients; h++)
+		{
+			if (BotAI_IsPointInHumanFireLine(h, pt, halfWidth, maxDist, useCache))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	if (useCache)
 	{
 		if (!BotAI_IsHumanHoldingGunCached(human, GetGameTime())) return false;
@@ -1061,18 +1401,19 @@ stock bool BotAI_IsPointInHumanFireLine(int human, const float pt[3], float half
 	return BotAI_HasWorldLOS(human, hEye, ptChest);
 }
 
-// Nudges a planned bot slot (formation / horde wall) sideways out of the human's active aiming corridor!
-// When the human is standing still and NOT firing, keep planned slots steady so panning the mouse never causes bots to fidget!
+// Nudges a planned bot slot (formation / horde wall) sideways (or behind human!) out of the human's active aiming corridor!
+// When calm (non-horde) and human is stationary & NOT firing, keep planned slots steady so mouse panning never makes bots fidget.
+// During an active horde, ALWAYS keep planned slots clear of the human's gun line!
 stock void BotAI_NudgeSlotOutOfHumanFireLine(int human, float slotPos[3], float halfWidth = 54.0, float maxDist = 320.0)
 {
 	if (!g_bAvoidFireline || !BotAI_IsHumanHoldingGun(human)) return;
 
-	bool firingNow = ((GetGameTime() - g_fHumanLastFire[human]) <= 1.25);
-	if (!firingNow)
+	bool firingNow = ((GetGameTime() - g_fHumanLastFire[human]) <= 1.50);
+	if (!firingNow && !g_bHordeActive)
 	{
 		float hVel[3];
 		GetEntPropVector(human, Prop_Data, "m_vecVelocity", hVel);
-		if ((hVel[0] * hVel[0] + hVel[1] * hVel[1]) < 4900.0) // < 70 u/s stationary camera look
+		if ((hVel[0] * hVel[0] + hVel[1] * hVel[1]) < 4900.0) // < 70 u/s stationary calm camera look
 		{
 			return;
 		}
@@ -1087,9 +1428,27 @@ stock void BotAI_NudgeSlotOutOfHumanFireLine(int human, float slotPos[3], float 
 	ptChest = slotPos; ptChest[2] += 36.0;
 	if (!BotAI_HasWorldLOS(human, hEye, ptChest)) return;
 
+	// During a horde with rear-guard enabled, prefer pulling slots cleanly BEHIND the human's aiming plane first!
+	if (g_bHordeActive && g_bHordeRearGuard && along <= 170.0)
+	{
+		float hPos[3];
+		GetClientAbsOrigin(human, hPos);
+		float sideSignB = (lat >= 0.0) ? 1.0 : -1.0;
+		float backCand[3];
+		backCand[0] = hPos[0] - fXY[0] * 78.0 + rXY[0] * (sideSignB * 48.0);
+		backCand[1] = hPos[1] - fXY[1] * 78.0 + rXY[1] * (sideSignB * 48.0);
+		backCand[2] = hPos[2];
+		if (BotAI_HasWalkableDirectPath(human, hPos, backCand) && !BotAI_IsHazardNear(backCand, 15625.0))
+		{
+			slotPos[0] = backCand[0];
+			slotPos[1] = backCand[1];
+			return;
+		}
+	}
+
 	float sideSign = (lat >= 0.0) ? 1.0 : -1.0;
-	float push = (halfWidth + 14.0) - FloatAbs(lat);
-	if (push < 24.0) push = 24.0;
+	float push = (halfWidth + 16.0) - FloatAbs(lat);
+	if (push < 28.0) push = 28.0;
 
 	// Try pushing to the nearer open side first (verifying player hull + solid ground underneath!)
 	for (int attempt = 0; attempt < 2; attempt++)
@@ -1107,8 +1466,9 @@ stock void BotAI_NudgeSlotOutOfHumanFireLine(int human, float slotPos[3], float 
 	}
 }
 
-// Verifies a short horizontal evasive sidestep has BOTH player-hull clearance (catches low railings/curbs/props)
-// AND solid ground underneath (never shoves a bot sideways off stairs, bridges, or catwalks!).
+// Verifies a short horizontal evasive sidestep has BOTH player-hull clearance (catches low railings/curbs/props),
+// continuous solid ground underneath (midpoint + endpoint + open overshoot margin), AND valid NavMesh at destination
+// (never shoves a bot sideways off stairs, bridges, catwalks, or rooftop edges!).
 stock bool BotAI_IsSafeLateralStep(int bot, const float botPos[3], const float dirXY[2], float stepDist)
 {
 	float dest[3];
@@ -1122,16 +1482,54 @@ stock bool BotAI_IsSafeLateralStep(int bot, const float botPos[3], const float d
 		return false;
 	}
 
-	float flStart[3], flEnd[3];
+	// Check midpoint AND destination solid floor
+	float flStart[3], flEnd[3], hitPt[3];
+	if (stepDist >= 32.0)
+	{
+		flStart[0] = botPos[0] + dirXY[0] * (stepDist * 0.5);
+		flStart[1] = botPos[1] + dirXY[1] * (stepDist * 0.5);
+		flStart[2] = botPos[2] + 22.0;
+		flEnd[0]   = flStart[0];
+		flEnd[1]   = flStart[1];
+		flEnd[2]   = botPos[2] - 46.0;
+		TR_TraceRayFilter(flStart, flEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+		if (!TR_DidHit()) return false;
+	}
+
 	flStart[0] = dest[0];
 	flStart[1] = dest[1];
-	flStart[2] = botPos[2] + 24.0;
+	flStart[2] = botPos[2] + 22.0;
 	flEnd[0]   = dest[0];
 	flEnd[1]   = dest[1];
-	flEnd[2]   = botPos[2] - 42.0;
-
+	flEnd[2]   = botPos[2] - 46.0;
 	TR_TraceRayFilter(flStart, flEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
-	return TR_DidHit();
+	if (!TR_DidHit()) return false;
+
+	TR_GetEndPosition(hitPt);
+	if (!BotAI_IsPointOnWalkableNav(hitPt, 40.0, 6.0, false))
+	{
+		return false;
+	}
+
+	// Overshoot margin: if 20u beyond dest is NOT stopped by a wall, verify there is no sheer cliff right past dest!
+	float overPos[3];
+	overPos[0] = dest[0] + dirXY[0] * 20.0;
+	overPos[1] = dest[1] + dirXY[1] * 20.0;
+	overPos[2] = hitPt[2];
+	float overFrac;
+	if (BotAI_TraceWalkStep(bot, hitPt, overPos, overFrac))
+	{
+		flStart[0] = overPos[0];
+		flStart[1] = overPos[1];
+		flStart[2] = hitPt[2] + 22.0;
+		flEnd[0]   = overPos[0];
+		flEnd[1]   = overPos[1];
+		flEnd[2]   = hitPt[2] - 58.0;
+		TR_TraceRayFilter(flStart, flEnd, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+		if (!TR_DidHit()) return false;
+	}
+
+	return true;
 }
 
 // Live OnPlayerRunCmd guard: prevents ANY bot movement (formation, horde hold, scavenge, or native AI)
@@ -1139,7 +1537,7 @@ stock bool BotAI_IsSafeLateralStep(int bot, const float botPos[3], const float d
 stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3], const float angles[3])
 {
 	if (!g_bAvoidFireline || !BotAI_IsAliveBot(bot)) return false;
-	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot]) return false;
+	if (g_bHazardEscaping[bot] || g_bTriggerPressingUse[bot] || g_bHordeThrowing[bot] || g_bDoorClosingBot[bot] || g_bBotHealChanneled[bot] || g_bBotJumping[bot]) return false;
 	if (g_bLadderClearing[bot] || g_bEndZoneEntering[bot] || g_bWitchCrowning[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot] || g_bFormationRescuing[bot]) return false;
 
 	float now = GetGameTime();
@@ -1156,6 +1554,10 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 			BotAI_SetWorldMoveVelocity(angles, g_fFireLineLastWorldVel[bot][0], g_fFireLineLastWorldVel[bot][1], vel);
 			if (g_bFireLineLastDuck[bot]) buttons |= IN_DUCK;
 			else buttons &= ~IN_DUCK;
+			if ((g_fFireLineLastWorldVel[bot][0] * g_fFireLineLastWorldVel[bot][0] + g_fFireLineLastWorldVel[bot][1] * g_fFireLineLastWorldVel[bot][1]) > 100.0)
+			{
+				g_bBotDirectStrafe[bot] = true;
+			}
 			return true;
 		}
 		return false;
@@ -1198,7 +1600,8 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 	{
 		if (!BotAI_IsHumanHoldingGunCached(h, now)) continue;
 
-		bool firingNow = ((now - g_fHumanLastFire[h]) <= 1.25);
+		bool firingNow  = ((now - g_fHumanLastFire[h]) <= 1.65);
+		bool activeFire = (firingNow || g_bHordeActive);
 		if ((inStartSafe || BotAI_IsInEndSafeOrEscapeCached(h, now) || g_bReviveGoing[bot] || g_bWitchStealth[bot]) && !firingNow) continue;
 
 		GetClientAbsOrigin(h, hPos);
@@ -1210,8 +1613,8 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 
 		if (!BotAI_GetHumanAimFrame(h, hEye, fXY, rXY, slopeZ)) continue;
 
-		float maxDist = firingNow ? 420.0 : 260.0;
-		float corrW   = firingNow ? 46.0  : 38.0;
+		float maxDist = activeFire ? 420.0 : 260.0;
+		float corrW   = activeFire ? 54.0  : 38.0;
 
 		float along, lat;
 		bool curInFront = BotAI_ProjectPointOnFrame(botPos, hEye, fXY, rXY, slopeZ, along, lat);
@@ -1219,7 +1622,7 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 		// CASE 1: Bot is ALREADY inside the human's firing corridor!
 		if (curInFront && along <= maxDist && FloatAbs(lat) < corrW)
 		{
-			if (!firingNow && moveSpd <= 30.0) continue;
+			if (!activeFire && moveSpd <= 30.0) continue;
 			if (!BotAI_HasWorldLOS(h, hEye, botChest)) continue;
 
 			if (!onStairOrDiffFloor)
@@ -1251,8 +1654,20 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 					}
 					if (hitsOtherHuman) continue;
 
+					// During horde rear-guard, blend a gentle backward pull when close in front of human so bot exits behind!
 					float evVx = stepDir[0] * 225.0;
 					float evVy = stepDir[1] * 225.0;
+					if (g_bHordeActive && g_bHordeRearGuard && along < 180.0)
+					{
+						float backDir[2];
+						backDir[0] = -fXY[0];
+						backDir[1] = -fXY[1];
+						if (BotAI_IsSafeLateralStep(bot, candPos, backDir, 36.0))
+						{
+							evVx = (stepDir[0] * 0.78 - fXY[0] * 0.62) * 235.0;
+							evVy = (stepDir[1] * 0.78 - fXY[1] * 0.62) * 235.0;
+						}
+					}
 					vel[0] = evVx * bFwd[0]   + evVy * bFwd[1];
 					vel[1] = evVx * bRight[0] + evVy * bRight[1];
 					buttons &= ~IN_DUCK;
@@ -1260,15 +1675,16 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 					g_fFireLineLastWorldVel[bot][0] = evVx;
 					g_fFireLineLastWorldVel[bot][1] = evVy;
 					g_bFireLineLastDuck[bot]        = false;
+					g_bBotDirectStrafe[bot]         = true;
 					return true;
 				}
 			}
 
-			// Narrow 1-person doorway/stairway/hallway: ONLY crouch to let human shoot overhead while human is ACTUALLY firing!
+			// Narrow 1-person doorway/stairway/hallway: crouch to let human shoot overhead while firing or holding a horde choke!
 			bool commonTooClose = ((now - g_fBotNearestCommonTime[bot]) <= 0.25)
 				? (g_fBotNearestCommonDistSqr[bot] <= 6400.0)
 				: false;
-			if (firingNow && along >= 32.0 && along <= 260.0 && !commonTooClose)
+			if (activeFire && along >= 32.0 && along <= 260.0 && !commonTooClose)
 			{
 				vel[0] = 0.0;
 				vel[1] = 0.0;
@@ -1317,14 +1733,30 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 			backDir[1] = -fXY[1];
 			if (BotAI_IsSafeLateralStep(bot, botPos, backDir, 44.0))
 			{
-				vAlong = -185.0; // Step behind the human's back to cross safely!
+				vAlong = -195.0; // Step behind the human's back to cross safely!
 			}
 		}
 
 		float safeVx = fXY[0] * vAlong + rXY[0] * vLat;
 		float safeVy = fXY[1] * vAlong + rXY[1] * vLat;
+		float safeSpdSqr = safeVx * safeVx + safeVy * safeVy;
 
-		if (!firingNow && (safeVx * safeVx + safeVy * safeVy) < 1600.0) continue;
+		if (!activeFire && safeSpdSqr < 1600.0) continue;
+
+		// Never push bot sideways/backward off a cliff/rooftop edge while deflecting around fireline!
+		if (safeSpdSqr >= 400.0)
+		{
+			float sSpd = SquareRoot(safeSpdSqr);
+			float sDir[2];
+			sDir[0] = safeVx / sSpd;
+			sDir[1] = safeVy / sSpd;
+			if (BotAI_HasLedgeDropAhead(bot, botPos, sDir[0], sDir[1], 36.0, 54.0, true))
+			{
+				safeVx = 0.0;
+				safeVy = 0.0;
+				safeSpdSqr = 0.0;
+			}
+		}
 
 		vel[0] = safeVx * bFwd[0]   + safeVy * bFwd[1];
 		vel[1] = safeVx * bRight[0] + safeVy * bRight[1];
@@ -1332,8 +1764,289 @@ stock bool BotAI_ApplyHumanFireLineAvoidance(int bot, int &buttons, float vel[3]
 		g_fFireLineLastWorldVel[bot][0] = safeVx;
 		g_fFireLineLastWorldVel[bot][1] = safeVy;
 		g_bFireLineLastDuck[bot]        = ((buttons & IN_DUCK) != 0);
+		if (safeSpdSqr >= 400.0) g_bBotDirectStrafe[bot] = true;
 		return true;
 	}
 
 	return false;
+}
+
+// Priority 4.5 (Final Anti-Ledge-Fall Safety Guard):
+//   - Prevents BOTH plugin horizontal steering (Tank kite, Charger dodge, Formation/Horde strafe, Fireline dodge)
+//     AND native bot AI from accidentally walking or blindly jumping over rooftop parapets / cliff edges into ledge-hang!
+//   - Allows normal stairs, ramps, curbs, ladder-top mounts, verified human jump shortcuts, and legitimate drop-downs
+//     when following a human leader who has already dropped below onto walkable lower NavMesh.
+stock bool BotAI_ApplyLedgeFallGuard(int bot, int &buttons, float vel[3], const float angles[3])
+{
+	if (!BotAI_IsAliveBot(bot)) return false;
+	if (g_bBotJumping[bot] || g_bBotHealChanneled[bot] || g_bTriggerPressingUse[bot]) return false;
+	if (L4D_IsPlayerIncapacitated(bot) || L4D_IsPlayerPinned(bot) || L4D_IsPlayerHangingFromLedge(bot)) return false;
+	if (GetEntityMoveType(bot) == MOVETYPE_LADDER) return false;
+	if ((GetEntityFlags(bot) & FL_ONGROUND) == 0) return false;
+
+	bool wantsJump = ((buttons & IN_JUMP) != 0);
+
+	float yawOnly[3], bFwd[3], bRight[3];
+	yawOnly[0] = 0.0;
+	yawOnly[1] = angles[1];
+	yawOnly[2] = 0.0;
+	GetAngleVectors(yawOnly, bFwd, bRight, NULL_VECTOR);
+
+	float inFwd   = vel[0];
+	float inRight = vel[1];
+	if (FloatAbs(inFwd) < 10.0 && FloatAbs(inRight) < 10.0)
+	{
+		if ((buttons & IN_FORWARD) != 0)   inFwd   += 220.0;
+		if ((buttons & IN_BACK) != 0)      inFwd   -= 220.0;
+		if ((buttons & IN_MOVERIGHT) != 0) inRight += 220.0;
+		if ((buttons & IN_MOVELEFT) != 0)  inRight -= 220.0;
+	}
+
+	float wVx = bFwd[0] * inFwd + bRight[0] * inRight;
+	float wVy = bFwd[1] * inFwd + bRight[1] * inRight;
+	float moveSpd = SquareRoot(wVx * wVx + wVy * wVy);
+
+	if (moveSpd < 20.0 && !wantsJump)
+	{
+		g_bLedgeLastAction[bot] = false;
+		return false;
+	}
+
+	float now = GetGameTime();
+	if (!wantsJump && now < g_fLedgeNextTrace[bot])
+	{
+		if (g_bLedgeLastAction[bot])
+		{
+			if (g_bLedgeLastBlockJump[bot]) buttons &= ~IN_JUMP;
+			if (g_bLedgeLastBrake[bot])
+			{
+				vel[0] = 0.0;
+				vel[1] = 0.0;
+				buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP);
+			}
+			else
+			{
+				BotAI_SetWorldMoveVelocity(angles, g_fLedgeLastWorldVel[bot][0], g_fLedgeLastWorldVel[bot][1], vel);
+				buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP);
+			}
+			return true;
+		}
+		return false;
+	}
+
+	g_fLedgeNextTrace[bot]     = now + 0.04;
+	g_bLedgeLastAction[bot]    = false;
+	g_bLedgeLastBrake[bot]     = false;
+	g_bLedgeLastBlockJump[bot] = false;
+
+	float botPos[3];
+	GetClientAbsOrigin(bot, botPos);
+
+	float dirX, dirY;
+	if (moveSpd >= 20.0)
+	{
+		dirX = wVx / moveSpd;
+		dirY = wVy / moveSpd;
+	}
+	else
+	{
+		float physVel[3];
+		GetEntPropVector(bot, Prop_Data, "m_vecVelocity", physVel);
+		float pSpd = SquareRoot(physVel[0] * physVel[0] + physVel[1] * physVel[1]);
+		if (pSpd >= 25.0)
+		{
+			dirX = physVel[0] / pSpd;
+			dirY = physVel[1] / pSpd;
+		}
+		else
+		{
+			dirX = bFwd[0];
+			dirY = bFwd[1];
+		}
+	}
+
+	// Check whether any alive human leader is genuinely below the bot (legitimate map drop-down progression)
+	bool humanBelow = false;
+	float hPos[3];
+	for (int h = 1; h <= MaxClients; h++)
+	{
+		if (!BotAI_IsAliveHuman(h)) continue;
+		GetClientAbsOrigin(h, hPos);
+		if (hPos[2] < (botPos[2] - 54.0) && BotAI_GetDistXY(botPos, hPos) <= 680.0)
+		{
+			humanBelow = true;
+			break;
+		}
+	}
+
+	bool pluginMove = g_bBotDirectStrafe[bot] || g_bCombatKitingTank[bot] || g_bCombatChargingDodge[bot];
+	bool changed = false;
+
+	// ---- Guard A: Block blind IN_JUMP over rooftop parapets / railings into sheer drops! ----
+	if (wantsJump)
+	{
+		float jumpMaxDrop = humanBelow ? 220.0 : 88.0;
+		bool jumpDangerous = false;
+
+		static const float jProbes[2] = { 54.0, 82.0 };
+		float jfS[3], jfE[3], jHit[3];
+		for (int p = 0; p < 2; p++)
+		{
+			jfS[0] = botPos[0] + dirX * jProbes[p];
+			jfS[1] = botPos[1] + dirY * jProbes[p];
+			jfS[2] = botPos[2] + 62.0;
+			jfE[0] = jfS[0];
+			jfE[1] = jfS[1];
+			jfE[2] = botPos[2] - jumpMaxDrop;
+
+			TR_TraceRayFilter(jfS, jfE, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+			if (!TR_DidHit())
+			{
+				jumpDangerous = true;
+				break;
+			}
+			TR_GetEndPosition(jHit);
+			if (!humanBelow && !BotAI_IsPointOnWalkableNav(jHit, 46.0, 12.0, false))
+			{
+				jumpDangerous = true;
+				break;
+			}
+		}
+
+		if (jumpDangerous)
+		{
+			buttons &= ~IN_JUMP;
+			g_bLedgeLastBlockJump[bot] = true;
+			changed = true;
+		}
+	}
+
+	// ---- Guard B: Prevent walking/strafing off open rooftop edges, balconies, bridges & lethal cliffs! ----
+	if (moveSpd < 20.0) return changed;
+
+	float walkMaxDrop = pluginMove ? 58.0 : (humanBelow ? 220.0 : 90.0);
+	bool walkDangerous = false;
+
+	static const float wProbes[2] = { 26.0, 46.0 };
+	static const float waistMins[3] = { -10.0, -10.0, 20.0 };
+	static const float waistMaxs[3] = {  10.0,  10.0, 54.0 };
+
+	for (int p = 0; p < 2; p++)
+	{
+		float probePt[3];
+		probePt[0] = botPos[0] + dirX * wProbes[p];
+		probePt[1] = botPos[1] + dirY * wProbes[p];
+		probePt[2] = botPos[2];
+
+		// If a solid wall / parapet physically stops walking at waist height, bot cannot walk through it on foot!
+		TR_TraceHullFilter(botPos, probePt, waistMins, waistMaxs, MASK_PLAYERSOLID, BotAI_TraceFilter_SightBlockers, bot);
+		if (TR_DidHit())
+		{
+			break;
+		}
+
+		float wfS[3], wfE[3], wHit[3];
+		wfS[0] = probePt[0];
+		wfS[1] = probePt[1];
+		wfS[2] = botPos[2] + 22.0;
+		wfE[0] = probePt[0];
+		wfE[1] = probePt[1];
+		wfE[2] = botPos[2] - walkMaxDrop;
+
+		TR_TraceRayFilter(wfS, wfE, MASK_PLAYERSOLID, RayType_EndPoint, BotAI_TraceFilter_SightBlockers, bot);
+		if (!TR_DidHit())
+		{
+			walkDangerous = true;
+			break;
+		}
+
+		TR_GetEndPosition(wHit);
+		if (pluginMove && !BotAI_IsPointOnWalkableNav(wHit, 42.0, 8.0, false))
+		{
+			walkDangerous = true;
+			break;
+		}
+		if (!pluginMove && !humanBelow && (botPos[2] - wHit[2]) > 64.0 && !BotAI_IsPointOnWalkableNav(wHit, 46.0, 12.0, true))
+		{
+			walkDangerous = true;
+			break;
+		}
+	}
+
+	if (!walkDangerous) return changed;
+
+	// Never stop native AI from intentionally mounting a downward ladder top (when NOT being pushed by plugin strafe!)
+	if (!pluginMove)
+	{
+		Address curArea = L4D_GetLastKnownArea(bot);
+		if (curArea != Address_Null)
+		{
+			if (g_hLedgeLadderTmp == null) g_hLedgeLadderTmp = new ArrayList();
+			g_hLedgeLadderTmp.Clear();
+			if (L4D_NavArea_GetLadder(curArea, g_hLedgeLadderTmp) > 0)
+			{
+				return changed;
+			}
+		}
+	}
+
+	// Smooth edge-slide: redirect velocity along a verified safe rooftop tangent (+75/-75/+105/-105 deg)
+	// so the bot glides cleanly along the ledge instead of freezing or slipping over the brink!
+	float baseRad = ArcTangent2(dirY, dirX);
+	static const float slideDegs[4] = { 75.0, -75.0, 105.0, -105.0 };
+	float slideSpeed = (moveSpd > 210.0) ? 210.0 : moveSpd;
+	if (slideSpeed < 150.0) slideSpeed = 150.0;
+
+	for (int s = 0; s < 4; s++)
+	{
+		float sRad = baseRad + DegToRad(slideDegs[s]);
+		float sDir[2];
+		sDir[0] = Cosine(sRad);
+		sDir[1] = Sine(sRad);
+		if (BotAI_IsSafeLateralStep(bot, botPos, sDir, 42.0))
+		{
+			float svX = sDir[0] * slideSpeed;
+			float svY = sDir[1] * slideSpeed;
+			BotAI_SetWorldMoveVelocity(angles, svX, svY, vel);
+			buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP);
+			g_bLedgeLastAction[bot]       = true;
+			g_bLedgeLastBrake[bot]        = false;
+			g_bLedgeLastBlockJump[bot]    = true;
+			g_fLedgeLastWorldVel[bot][0]  = svX;
+			g_fLedgeLastWorldVel[bot][1]  = svY;
+			return true;
+		}
+	}
+
+	// Corner / narrow ledge with no safe tangent: counter-brake physical momentum if sliding toward cliff, else hard stop!
+	float physVel[3];
+	GetEntPropVector(bot, Prop_Data, "m_vecVelocity", physVel);
+	float physToward = physVel[0] * dirX + physVel[1] * dirY;
+	if (physToward > 35.0)
+	{
+		float backDir[2];
+		backDir[0] = -dirX;
+		backDir[1] = -dirY;
+		if (BotAI_IsSafeLateralStep(bot, botPos, backDir, 36.0))
+		{
+			float bvX = backDir[0] * 175.0;
+			float bvY = backDir[1] * 175.0;
+			BotAI_SetWorldMoveVelocity(angles, bvX, bvY, vel);
+			buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP);
+			g_bLedgeLastAction[bot]       = true;
+			g_bLedgeLastBrake[bot]        = false;
+			g_bLedgeLastBlockJump[bot]    = true;
+			g_fLedgeLastWorldVel[bot][0]  = bvX;
+			g_fLedgeLastWorldVel[bot][1]  = bvY;
+			return true;
+		}
+	}
+
+	vel[0] = 0.0;
+	vel[1] = 0.0;
+	buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP);
+	g_bLedgeLastAction[bot]    = true;
+	g_bLedgeLastBrake[bot]     = true;
+	g_bLedgeLastBlockJump[bot] = true;
+	return true;
 }
